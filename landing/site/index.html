@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llm-sessions — 11 coding agents, one view of your session history</title>
+<meta name="description" content="Rust TUI that merges the session histories of Claude Code, Codex, OpenCode, Gemini CLI, Cursor CLI and six more coding agents into one per-project view.">
+<link rel="canonical" href="https://llm-sessions.wykw.it/">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#1a1b26" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#eceef5" media="(prefers-color-scheme: light)">
+<meta name="author" content="wykwit">
+<meta name="robots" content="index, follow">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="llm-sessions">
+<meta property="og:title" content="llm-sessions — 11 coding agents, one view">
+<meta property="og:description" content="One keyboard-driven TUI for every coding agent's session history, rolled up per project. Liveness read from /proc. Rust, MIT.">
+<meta property="og:url" content="https://llm-sessions.wykw.it/">
+<meta property="og:image" content="https://llm-sessions.wykw.it/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="llm-sessions terminal UI: workspaces, sessions with a subagent tree, and a transcript">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="llm-sessions — 11 coding agents, one view">
+<meta name="twitter:description" content="One keyboard-driven TUI for every coding agent's session history, rolled up per project. Liveness read from /proc. Rust, MIT.">
+<meta name="twitter:image" content="https://llm-sessions.wykw.it/assets/og.png">
+
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="/fonts/jetbrains-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/jetbrains-mono-700.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/styles.css">
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "llm-sessions",
+  "description": "Workspace-first TUI explorer for local LLM coding-agent sessions. Merges the histories of 11 coding agents into one per-project view.",
+  "url": "https://llm-sessions.wykw.it/",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "Linux",
+  "softwareVersion": "0.3.0",
+  "license": "https://opensource.org/licenses/MIT",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+  "downloadUrl": "https://crates.io/crates/llm-sessions",
+  "sameAs": [
+    "https://gitlab.com/wykwit/llm-sessions",
+    "https://github.com/wykwit/llm-sessions",
+    "https://crates.io/crates/llm-sessions",
+    "https://aur.archlinux.org/packages/llm-sessions"
+  ]
+}
+</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="topbar">
+  <a class="brand" href="/" aria-label="llm-sessions home"><span class="dot" aria-hidden="true">●</span>llm-sessions</a>
+  <nav class="crumbs" aria-label="Sections">
+    <ol>
+      <li><a href="#install">install</a></li>
+      <li><a href="#features">features</a></li>
+      <li><a href="#sources">sources</a></li>
+      <li><a href="#screenshots">screenshots</a></li>
+      <li><a href="#limits">limits</a></li>
+    </ol>
+  </nav>
+  <nav class="repos" aria-label="Project links">
+    <a href="https://gitlab.com/wykwit/llm-sessions">GitLab</a>
+    <a href="https://github.com/wykwit/llm-sessions">GitHub</a>
+    <a href="https://crates.io/crates/llm-sessions">crates.io</a>
+  </nav>
+</header>
+
+<main id="main">
+
+<section class="hero" aria-labelledby="hero-title">
+  <div class="hero-text">
+    <h1 id="hero-title">11 coding agents, <span class="nowrap">one view.</span></h1>
+    <div class="hero-side">
+      <p class="lead">Claude Code, Codex, OpenCode, OMP, Gemini CLI, Cursor CLI, and five more agents, merged into one list, rolled up per project, live via <code>/proc</code>. Search across everything, resume any session, follow one live, send it a message.</p>
+      <div class="cmd" data-cmd>
+        <pre><code><span class="prompt" aria-hidden="true">$ </span>cargo install llm-sessions</code></pre>
+        <button class="copy" type="button" data-copy="cargo install llm-sessions" hidden>copy</button>
+      </div>
+      <p class="facts">Rust · MIT · Linux · v0.3.0 · also on the <a href="https://aur.archlinux.org/packages/llm-sessions">AUR</a></p>
+    </div>
+  </div>
+
+  <figure class="term demo">
+    <img src="/assets/demo.gif" width="1398" height="888" alt="Demo of the llm-sessions terminal UI: workspaces with live sessions, following a subagent link into its transcript, full-text search for “pricing”, the fullscreen reader, a live:yes filter, and the timeline view" fetchpriority="high">
+    <figcaption>11 coding agents, one explorer. Workspaces roll up; liveness is read from <code>/proc</code>.</figcaption>
+  </figure>
+</section>
+
+<section class="pane" id="why" aria-labelledby="why-title">
+  <h2 class="pane-title" id="why-title">what happened in <em>this</em> project?</h2>
+  <div class="split">
+    <div class="prose">
+      <p>Every coding agent keeps its history in its own private store. llm-sessions reads all of them and answers one question per workspace, without hopping between four tools.</p>
+      <p>It is read-only toward the agents: the only writes are its own archive overlay and a disposable search index. Credential files are never opened. Browsing needs no index: a full scan takes about 80&nbsp;ms, so the TUI rescans every 2&nbsp;seconds.</p>
+      <p>Workspaces roll up to their repository, and worktrees map to the main one. Unknown records survive as folded raw JSON, so a session always opens.</p>
+    </div>
+    <pre class="output" aria-label="Example output of llm-sessions workspaces"><code><span class="prompt">$ </span>llm-sessions workspaces
+ <span class="n">102</span>  ~/code/web-store          <span class="a">claude omp opencode</span>
+  <span class="n">43</span>  ~/code/pricing-service    <span class="a">codex omp opencode</span>
+ <span class="n">101</span>  ~/code/llm-usage-monitor  <span class="a">codex opencode</span></code></pre>
+  </div>
+</section>
+
+<section class="pane" id="install" aria-labelledby="install-title">
+  <h2 class="pane-title" id="install-title">install</h2>
+  <div>
+    <div class="install-item">
+      <h3>crates.io</h3>
+      <div class="cmd" data-cmd>
+        <pre><code><span class="prompt" aria-hidden="true">$ </span>cargo install llm-sessions</code></pre>
+        <button class="copy" type="button" data-copy="cargo install llm-sessions" hidden>copy</button>
+      </div>
+      <p>Requires Rust 1.96+. Features <code>serve</code> and <code>http</code> are on by default; <code>--no-default-features</code> builds an SSH-only CLI/TUI.</p>
+    </div>
+    <div class="install-item">
+      <h3>Arch Linux (AUR)</h3>
+      <div class="cmd" data-cmd>
+        <pre><code><span class="prompt" aria-hidden="true">$ </span>paru -S llm-sessions</code></pre>
+        <button class="copy" type="button" data-copy="paru -S llm-sessions" hidden>copy</button>
+      </div>
+      <p>Package <a href="https://aur.archlinux.org/packages/llm-sessions"><code>llm-sessions</code></a>; any AUR helper works (<code>yay -S llm-sessions</code>).</p>
+    </div>
+    <div class="install-item">
+      <h3>From a checkout</h3>
+      <div class="cmd" data-cmd>
+        <pre><code><span class="prompt" aria-hidden="true">$ </span>git clone https://gitlab.com/wykwit/llm-sessions
+<span class="prompt" aria-hidden="true">$ </span>cargo install --path llm-sessions</code></pre>
+        <button class="copy" type="button" data-copy="git clone https://gitlab.com/wykwit/llm-sessions &amp;&amp; cargo install --path llm-sessions" hidden>copy</button>
+      </div>
+      <p>Then run <code>llm-sessions</code> with no arguments: workspaces → sessions → transcripts, all agents merged into one list.</p>
+    </div>
+  </div>
+</section>
+
+<section class="pane" id="features" aria-labelledby="features-title">
+  <h2 class="pane-title" id="features-title">features · 10</h2>
+  <div class="table-wrap">
+    <table class="features">
+      <thead>
+        <tr><th scope="col">Feature</th><th scope="col">What it does</th><th scope="col">Try</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <th scope="row">Query grammar</th>
+          <td>One grammar shared by the filter <kbd>/</kbd>, full-text search <kbd>s</kbd>, <code>list -q</code>, and the API. Unknown keys become free text.</td>
+          <td><code>source:claude live:yes cost:&gt;1</code></td>
+        </tr>
+        <tr>
+          <th scope="row">Subagent trees</th>
+          <td>Subagents and forks nest under their parent. <kbd>Enter</kbd> on a delegating tool call follows into the child transcript.</td>
+          <td><kbd>Enter</kbd> · <kbd>z a</kbd> <kbd>z M</kbd></td>
+        </tr>
+        <tr>
+          <th scope="row">Live liveness via <code>/proc</code></th>
+          <td><span class="live">●</span> means a process holds the session file open. It is read from <code>/proc</code>, not guessed from timestamps. Follow it live, or jump tmux focus to it.</td>
+          <td><kbd>f</kbd> follow · <kbd>J</kbd> tmux</td>
+        </tr>
+        <tr>
+          <th scope="row">Full-text search</th>
+          <td>An optional FTS5 index for <code>body:</code> queries across every transcript. Safe to delete; browsing never needs it.</td>
+          <td><code>llm-sessions index</code></td>
+        </tr>
+        <tr>
+          <th scope="row">Usage reports</th>
+          <td>Tokens and cost aggregated by workspace, model, agent, or day.</td>
+          <td><code>usage --by workspace --since 7d</code></td>
+        </tr>
+        <tr>
+          <th scope="row">Resume &amp; insert</th>
+          <td>Quit printing the agent's resume command, or send one message to a session through the agent's own headless CLI, run in the session's directory.</td>
+          <td><kbd>r</kbd> resume · <kbd>i</kbd> insert</td>
+        </tr>
+        <tr>
+          <th scope="row">SSH hosts merge</th>
+          <td>A <code>hosts.json</code> merges remote machines in over SSH; their sessions appear beside local ones, with a host view of their own.</td>
+          <td><code>llm-sessions hosts add</code> · view <kbd>5</kbd></td>
+        </tr>
+        <tr>
+          <th scope="row">API server</th>
+          <td>Read-only HTTP and WebSocket API: session lists, transcripts, and live snapshots on change. Bearer token required.</td>
+          <td><code>llm-sessions serve --token &lt;t&gt;</code></td>
+        </tr>
+        <tr>
+          <th scope="row">Federation</th>
+          <td>Peers running llm-sessions expose their own hosts, up to 8 hops. Each machine has a UUID; sessions reached by several routes merge by origin, source, and id.</td>
+          <td><code>serve --federate</code></td>
+        </tr>
+        <tr>
+          <th scope="row">Web dashboard</th>
+          <td>Live sessions by status, fleet stats, per-agent and per-workspace totals, and an activity heatmap, in the browser.</td>
+          <td><code>llm-sessions serve --dashboard</code></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="legend" role="group" aria-labelledby="legend-title">
+    <h3 id="legend-title">Liveness</h3>
+    <dl>
+      <div><dt><span class="live">●</span></dt><dd>exact: a process holds the session file open</dd></div>
+      <div><dt><span class="inferred">○</span></dt><dd>inferred: matching agent with cwd inside the workspace</dd></div>
+      <div><dt><span class="recent">·</span></dt><dd>written recently, nothing attached</dd></div>
+      <div><dt><span class="stale"><span class="sr-only">blank</span></span></dt><dd>stale</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section class="pane" id="sources" aria-labelledby="sources-title">
+  <h2 class="pane-title" id="sources-title">sources · 11</h2>
+  <div class="split split-sources">
+    <div class="prose">
+      <p>Each store was reverse-engineered from the agent's own files. Missing agents are skipped; a failing source shows a status-bar warning instead of breaking the list.</p>
+      <p>Not supported: Cursor GUI, Antigravity, Devin.</p>
+      <p><code>llm-sessions sources</code> lists the stores detected on your machine and what each one costs to scan.</p>
+    </div>
+    <div class="table-wrap">
+      <table class="sources">
+        <thead><tr><th scope="col">Agent</th><th scope="col">Store</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">OMP</th><td><code>~/.omp/agent/sessions/&lt;bucket&gt;/*.jsonl</code></td></tr>
+          <tr><th scope="row">Claude Code</th><td><code>~/.claude/projects/&lt;dir&gt;/*.jsonl</code></td></tr>
+          <tr><th scope="row">Codex</th><td><code>~/.codex/sessions/**/rollout-*.jsonl</code> + <code>state_5.sqlite</code></td></tr>
+          <tr><th scope="row">OpenCode (v1, v2)</th><td><code>~/.local/share/opencode/opencode.db</code></td></tr>
+          <tr><th scope="row">Copilot CLI</th><td><code>~/.copilot/session-store.db</code> + <code>session-state/</code></td></tr>
+          <tr><th scope="row">Kilo</th><td><code>~/.local/share/kilo/kilo.db</code></td></tr>
+          <tr><th scope="row">Goose</th><td><code>~/.local/share/goose/sessions/*.jsonl</code> + <code>projects.json</code></td></tr>
+          <tr><th scope="row">Cursor CLI</th><td><code>~/.cursor/projects/*/agent-transcripts/**/*.jsonl</code></td></tr>
+          <tr><th scope="row">Gemini CLI</th><td><code>~/.gemini/tmp/&lt;hash&gt;/chats/*.json</code></td></tr>
+          <tr><th scope="row">Hermes</th><td><code>~/.hermes/state.db</code></td></tr>
+          <tr><th scope="row">OpenClaw</th><td><code>~/.openclaw/agents/*/sessions/*.jsonl</code> + <code>sessions.json</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="pane" id="screenshots" aria-labelledby="screenshots-title">
+  <h2 class="pane-title" id="screenshots-title">screenshots · 6</h2>
+  <div class="shots">
+    <figure class="shot shot-wide">
+      <a href="/assets/screenshots/overview.png"><img src="/assets/screenshots/overview.png" width="1636" height="1034" loading="lazy" decoding="async" alt="Workspace view: workspaces with live dots, an OMP session with two nested subagents, and its transcript"></a>
+      <figcaption><strong>Workspace view.</strong> Workspaces, sessions with a live subagent tree, transcript.</figcaption>
+    </figure>
+    <figure class="shot shot-tall">
+      <a href="/assets/screenshots/dashboard.png"><img src="/assets/screenshots/dashboard.png" width="1280" height="1425" loading="lazy" decoding="async" alt="Web dashboard: live sessions by status, fleet stats, sessions per day heatmap, totals by agent and workspace"></a>
+      <figcaption><strong>Web dashboard.</strong> <code>serve --dashboard</code>: live sessions by status, fleet stats, activity heatmap.</figcaption>
+    </figure>
+    <figure class="shot">
+      <a href="/assets/screenshots/timeline-insert.png"><img src="/assets/screenshots/timeline-insert.png" width="1636" height="1034" loading="lazy" decoding="async" alt="Timeline of every agent's sessions with an insert-mode prompt open"></a>
+      <figcaption><strong>Timeline &amp; insert.</strong> View <kbd>6</kbd>, one message with <kbd>i</kbd>.</figcaption>
+    </figure>
+    <figure class="shot">
+      <a href="/assets/screenshots/search.png"><img src="/assets/screenshots/search.png" width="1636" height="1034" loading="lazy" decoding="async" alt="Sessions narrowed to transcript body matches for the word pricing"></a>
+      <figcaption><strong>Full-text search.</strong> <kbd>s</kbd> narrows to body matches.</figcaption>
+    </figure>
+    <figure class="shot">
+      <a href="/assets/screenshots/reader.png"><img src="/assets/screenshots/reader.png" width="1076" height="836" loading="lazy" decoding="async" alt="Fullscreen transcript reader showing thinking, tool calls, model, tokens and cost per turn"></a>
+      <figcaption><strong>Fullscreen reader.</strong> <kbd>Ctrl-W o</kbd> or <kbd>F11</kbd>.</figcaption>
+    </figure>
+    <figure class="shot">
+      <a href="/assets/screenshots/help.png"><img src="/assets/screenshots/help.png" width="1636" height="1034" loading="lazy" decoding="async" alt="Help overlay listing every key binding"></a>
+      <figcaption><strong>Help.</strong> <kbd>?</kbd> lists every key.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="pane" id="limits" aria-labelledby="limits-title">
+  <h2 class="pane-title" id="limits-title">limits</h2>
+  <ul class="limits">
+    <li><strong>Linux only.</strong> Liveness reads <code>/proc</code> to find processes holding session files open.</li>
+    <li><strong>Rust 1.96+</strong> to build from crates.io or a checkout.</li>
+    <li><strong>Not every agent.</strong> Cursor GUI, Antigravity, and Devin are not supported.</li>
+    <li><strong>Insert is one-shot and careful.</strong> One writer per conversation: OMP and Hermes sessions must be idle; subagents, remote rows, and <code>--read-only</code> are refused.</li>
+    <li><strong>HTTP peers are read-mostly.</strong> Listing and transcripts work; resume, insert, and <code>top</code> do not.</li>
+    <li><strong>No TLS in <code>serve</code>.</strong> Put a reverse proxy in front when binding off loopback. <code>--no-auth</code> works on loopback only.</li>
+    <li><strong>SSH is non-interactive.</strong> <code>BatchMode=yes</code>, so passphrase-protected keys fail fast.</li>
+    <li><strong>Status is a guess.</strong> <code>running</code>, <code>idle</code>, <code>waiting</code>, <code>failed</code>, <code>done</code> come from liveness plus the transcript tail.</li>
+  </ul>
+</section>
+
+<section class="close" aria-labelledby="close-title">
+  <h2 id="close-title">One list for every agent you run.</h2>
+  <div class="cmd" data-cmd>
+    <pre><code><span class="prompt" aria-hidden="true">$ </span>cargo install llm-sessions</code></pre>
+    <button class="copy" type="button" data-copy="cargo install llm-sessions" hidden>copy</button>
+  </div>
+  <ul class="links">
+    <li><a href="https://gitlab.com/wykwit/llm-sessions">Source &amp; issues on GitLab</a></li>
+    <li><a href="https://github.com/wykwit/llm-sessions">GitHub mirror</a></li>
+    <li><a href="https://crates.io/crates/llm-sessions">crates.io</a></li>
+    <li><a href="https://aur.archlinux.org/packages/llm-sessions">AUR</a></li>
+    <li><a href="https://gitlab.com/wykwit/llm-sessions/-/blob/main/README.md">README</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer class="statusbar">
+  <p>llm-sessions · MIT · <a href="https://gitlab.com/wykwit/llm-sessions/-/blob/main/LICENSE">license</a> · <a href="/llms.txt">llms.txt</a></p>
+  <p class="keys" aria-hidden="true"><kbd>j</kbd> <kbd>k</kbd> move · <kbd>g</kbd> <kbd>G</kbd> top/bottom</p>
+</footer>
+
+<script>
+(() => {
+  for (const btn of document.querySelectorAll('[data-copy]')) {
+    if (!navigator.clipboard) break;
+    btn.hidden = false;
+    btn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(btn.dataset.copy);
+        btn.textContent = 'copied';
+      } catch {
+        btn.textContent = 'select & copy';
+      }
+      setTimeout(() => { btn.textContent = 'copy'; }, 1600);
+    });
+  }
+
+  const panes = [...document.querySelectorAll('.pane')];
+  const crumbs = new Map([...document.querySelectorAll('.crumbs a')].map(a => [a.hash.slice(1), a]));
+  const focus = pane => {
+    for (const p of panes) p.classList.toggle('is-focused', p === pane);
+    for (const [id, a] of crumbs) {
+      if (id === pane?.id) a.setAttribute('aria-current', 'location');
+      else a.removeAttribute('aria-current');
+    }
+  };
+  const io = new IntersectionObserver(entries => {
+    for (const e of entries) if (e.isIntersecting) focus(e.target);
+  }, { rootMargin: '-45% 0px -50% 0px' });
+  panes.forEach(p => io.observe(p));
+
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const go = el => el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+  addEventListener('keydown', e => {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.target.closest('input, textarea, [contenteditable]')) return;
+    const cur = panes.findIndex(p => p.classList.contains('is-focused'));
+    if (e.key === 'j') go(panes[Math.min(cur + 1, panes.length - 1)]);
+    else if (e.key === 'k') cur > 0 ? go(panes[cur - 1]) : scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
+    else if (e.key === 'g') scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
+    else if (e.key === 'G') go(panes[panes.length - 1]);
+  });
+})();
+</script>
+</body>
+</html>
