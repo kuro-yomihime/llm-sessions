@@ -122,6 +122,7 @@ codegen-units = 1
 strip = "debuginfo"
 
 [dev-dependencies]
+proptest = "1"
 rusqlite = { version = "0.40", features = ["bundled"] }
 # Route and stream tests for `serve`: requests without a socket, and a
 # WebSocket client. Both are already in the tree under the `serve` feature.

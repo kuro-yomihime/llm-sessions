@@ -181,6 +181,11 @@ and unterminated quotes become free text; the API reports each one in
 `warnings`. `today` and `yesterday` start at UTC midnight (the API's `tz=`
 moves that).
 
+Parser property tests cover warning emission, empty and malformed queries,
+unknown fields, duplicate filters, and Unicode values. Run them with
+`cargo test --lib catalog::query::tests`; generated cases use a fixed seed
+for reproducible failures.
+
 ## Remote hosts
 
 Configure in `$XDG_CONFIG_HOME/llm-sessions/hosts.json`, or via

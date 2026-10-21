@@ -388,6 +388,7 @@ fn parse_archived(value: &str) -> Option<Archived> {
 mod tests {
     use std::path::PathBuf;
 
+    use proptest::prelude::*;
     use time::OffsetDateTime;
 
     use super::*;
@@ -455,36 +456,240 @@ mod tests {
         assert!(colon.matches(&session(SourceId::Omp, ":", "/work")));
     }
 
-    #[test]
-    fn terms_degraded_to_free_text_are_reported() {
-        let query = Query::parse("hots:fe-1 after:yesterdy host:fe source:omp body:x plain");
-        assert_eq!(
-            query.warnings(),
-            [
-                r#"unknown filter key "hots" in "hots:fe-1"; searched as free text"#,
-                r#"unreadable value in "after:yesterdy"; searched as free text"#,
-            ]
-        );
-        assert_eq!(query.hosts().collect::<Vec<_>>(), ["fe"]);
+    fn filter_key() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec![
+            "source",
+            "agent",
+            "ws",
+            "workspace",
+            "host",
+            "machine",
+            "model",
+            "branch",
+            "id",
+            "after",
+            "before",
+            "cost",
+            "live",
+            "archived",
+            "body",
+        ])
     }
 
-    #[test]
-    fn empty_and_unterminated_filters_are_reported_but_free_text_is_not() {
-        let empty = Query::parse("after: Before: plain note: :x");
-        assert_eq!(
-            empty.warnings(),
-            [
-                r#"empty value in "after:"; searched as free text"#,
-                r#"empty value in "Before:"; searched as free text"#,
-            ]
-        );
-        let unterminated = Query::parse(r#"plain after:"unfinished"#);
-        assert_eq!(
-            unterminated.warnings(),
-            [r#"unterminated quote in "after:unfinished"; searched as free text"#]
-        );
-        assert!(Query::parse(r#"title:"unfinished"#).warnings().is_empty());
-        assert!(Query::parse(r#"say "hello"#).warnings().is_empty());
+    fn quoted_value() -> impl Strategy<Value = String> {
+        // Whitespace, colons and non-ASCII characters are intentional; only
+        // the quote delimiter is excluded so these remain one quoted value.
+        prop::collection::vec(
+            prop_oneof![
+                any::<char>().prop_filter("not a quote delimiter", |c| *c != '"'),
+                prop::sample::select(vec!['é', 'İ', 'Σ', '界', '😀', '\u{2003}', '\n']),
+            ],
+            1..24,
+        )
+        .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0x005E_5510),
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn empty_query_has_no_constraints(
+            fragments in prop::collection::vec(
+                prop::sample::select(vec![" ", "\t", "\n", "\r", "\u{a0}", "\u{2003}", "\u{3000}", "\"\""]),
+                0..32,
+            ),
+            archived in any::<bool>(),
+        ) {
+            let query = Query::parse_at(&fragments.concat(), OffsetDateTime::UNIX_EPOCH);
+            let mut row = session(SourceId::Omp, "", "");
+            row.archived = archived;
+            prop_assert!(query.is_empty());
+            prop_assert!(query.warnings().is_empty());
+            prop_assert_eq!(query.body_query(), None);
+            prop_assert!(!query.needs_index());
+            prop_assert!(!query.has_archived_filter());
+            prop_assert!(query.matches(&row));
+        }
+
+        #[test]
+        fn empty_known_filters_warn_and_remain_searchable(
+            key in filter_key(),
+            uppercase in any::<bool>(),
+            quoted in any::<bool>(),
+        ) {
+            let key = if uppercase { key.to_ascii_uppercase() } else { key.to_owned() };
+            let term = format!("{key}:");
+            let input = if quoted { format!("{term}\"\"") } else { term.clone() };
+            let query = Query::parse_at(&input, OffsetDateTime::UNIX_EPOCH);
+            prop_assert_eq!(query.warnings().len(), 1);
+            prop_assert_eq!(query.body_query(), Some(term.to_lowercase()));
+            prop_assert!(!query.is_empty());
+            prop_assert!(!query.needs_index());
+            prop_assert!(!query.has_archived_filter());
+            prop_assert!(query.matches(&session(SourceId::Omp, &term, "")));
+            prop_assert!(!query.matches(&session(SourceId::Omp, "", "")));
+        }
+
+        #[test]
+        fn unterminated_known_filters_warn_without_activating_filters(
+            key in filter_key(),
+            value in quoted_value(),
+            uppercase in any::<bool>(),
+        ) {
+            let key = if uppercase { key.to_ascii_uppercase() } else { key.to_owned() };
+            let term = format!("{key}:{value}");
+            let query = Query::parse_at(&format!("{key}:\"{value}"), OffsetDateTime::UNIX_EPOCH);
+            prop_assert_eq!(query.warnings().len(), 1);
+            prop_assert_eq!(query.body_query(), Some(term.to_lowercase()));
+            prop_assert!(!query.needs_index());
+            prop_assert!(!query.has_archived_filter());
+            prop_assert!(query.matches(&session(SourceId::Omp, &term, "")));
+            prop_assert!(!query.matches(&session(SourceId::Omp, "", "")));
+        }
+
+        #[test]
+        fn unterminated_free_text_does_not_warn(
+            value in quoted_value(),
+        ) {
+            let term = format!("text {value}");
+            let query = Query::parse_at(&format!("\"{term}"), OffsetDateTime::UNIX_EPOCH);
+            prop_assert!(query.warnings().is_empty());
+            prop_assert_eq!(query.body_query(), Some(term.to_lowercase()));
+            prop_assert!(!query.needs_index());
+            prop_assert!(!query.has_archived_filter());
+            prop_assert!(query.matches(&session(SourceId::Omp, &term, "")));
+            prop_assert!(!query.matches(&session(SourceId::Omp, "", "")));
+        }
+
+        #[test]
+        fn unknown_fields_stay_literal_with_warnings_only_for_complete_values(
+            key in "unknown_[a-zé界]{0,12}",
+            value in prop::option::of(quoted_value()),
+            balanced in any::<bool>(),
+        ) {
+            let value = value.unwrap_or_default();
+            let term = format!("{key}:{value}");
+            let closing = if balanced { "\"" } else { "" };
+            let query = Query::parse_at(
+                &format!("{key}:\"{value}{closing}"),
+                OffsetDateTime::UNIX_EPOCH,
+            );
+            // Incomplete unknown fields are ordinary text, not dropped filters.
+            prop_assert_eq!(query.warnings().len(), usize::from(balanced && !value.is_empty()));
+            prop_assert_eq!(query.body_query(), Some(term.to_lowercase()));
+            prop_assert!(!query.needs_index());
+            prop_assert!(!query.has_archived_filter());
+            prop_assert!(query.matches(&session(SourceId::Omp, &term, "")));
+            prop_assert!(!query.matches(&session(SourceId::Omp, "", "")));
+        }
+
+        #[test]
+        fn each_invalid_term_warns_without_discarding_valid_filters(
+            terms in prop::collection::vec(
+                prop::sample::select(vec![
+                    "after:not-a-date", "before:not-a-date", "cost:NaN", "cost:inf",
+                    "cost:>inf", "cost:<-inf", "cost:money", "live:maybe",
+                    "archived:maybe", "hots:remote", "after:", "body:",
+                ]),
+                1..16,
+            ),
+        ) {
+            let literal = terms.join(" ");
+            let query = Query::parse_at(
+                &format!("source:omp body:needle {literal}"),
+                OffsetDateTime::UNIX_EPOCH,
+            );
+            prop_assert_eq!(query.warnings().len(), terms.len());
+            prop_assert_eq!(query.body_query(), Some(format!("needle {}", literal.to_lowercase())));
+            prop_assert!(query.needs_index());
+            prop_assert!(!query.has_archived_filter());
+            prop_assert!(query.matches(&session(SourceId::Omp, &literal, "")));
+            prop_assert!(!query.matches(&session(SourceId::Claude, &literal, "")));
+            prop_assert!(!query.matches(&session(SourceId::Omp, "", "")));
+        }
+
+        #[test]
+        fn duplicate_source_filters_intersect_instead_of_overriding(
+            first in prop::sample::select(SourceId::ALL),
+            second in prop::sample::select(SourceId::ALL),
+            source in prop::sample::select(SourceId::ALL),
+            repetitions in 1..6usize,
+        ) {
+            let input = format!(
+                "{}agent:{}",
+                format!("source:{} ", first.name()).repeat(repetitions),
+                second.name(),
+            );
+            let query = Query::parse_at(&input, OffsetDateTime::UNIX_EPOCH);
+            prop_assert!(query.warnings().is_empty());
+            prop_assert_eq!(
+                query.matches(&session(source, "", "")),
+                source == first && source == second,
+            );
+        }
+
+        #[test]
+        fn duplicate_boolean_filters_preserve_contradictions(
+            key in prop::sample::select(vec!["live", "archived"]),
+            first in any::<bool>(),
+            second in any::<bool>(),
+            actual in any::<bool>(),
+        ) {
+            let word = |value| if value { "yes" } else { "no" };
+            let query = Query::parse_at(
+                &format!("{key}:{} {key}:{}", word(first), word(second)),
+                OffsetDateTime::UNIX_EPOCH,
+            );
+            let mut row = session(SourceId::Omp, "", "");
+            row.archived = actual;
+            row.liveness = if actual { Liveness::Live { pid: 1 } } else { Liveness::Stale };
+            prop_assert!(query.warnings().is_empty());
+            prop_assert_eq!(query.has_archived_filter(), key == "archived");
+            prop_assert_eq!(query.matches(&row), actual == first && actual == second);
+        }
+
+        #[test]
+        fn quoted_unicode_metadata_filters_match_the_whole_value(
+            key in prop::sample::select(vec!["ws", "workspace", "model", "branch", "id"]),
+            value in quoted_value(),
+            uppercase in any::<bool>(),
+        ) {
+            let key = if uppercase { key.to_ascii_uppercase() } else { key.to_owned() };
+            let query = Query::parse_at(&format!("{key}:\"{value}\""), OffsetDateTime::UNIX_EPOCH);
+            let mut row = session(SourceId::Omp, "", &value);
+            row.id.clone_from(&value);
+            row.model = Some(value.clone());
+            row.branch = Some(value);
+            prop_assert!(query.warnings().is_empty());
+            prop_assert!(!query.needs_index());
+            prop_assert!(query.matches(&row));
+            let mut absent = session(SourceId::Omp, "", "");
+            absent.id.clear();
+            prop_assert!(!query.matches(&absent));
+        }
+
+        #[test]
+        fn duplicate_unicode_body_filters_preserve_text_and_order(
+            first in quoted_value(),
+            second in quoted_value(),
+            repetitions in 1..6usize,
+        ) {
+            let input = format!(
+                "{}body:\"{second}\"",
+                format!("body:\"{first}\" ").repeat(repetitions),
+            );
+            let query = Query::parse_at(&input, OffsetDateTime::UNIX_EPOCH);
+            let mut expected = vec![first; repetitions];
+            expected.push(second);
+            prop_assert!(query.warnings().is_empty());
+            prop_assert!(query.needs_index());
+            prop_assert!(!query.is_empty());
+            prop_assert_eq!(query.body_query(), Some(expected.join(" ")));
+            prop_assert!(query.matches(&session(SourceId::Omp, "", "")));
+        }
     }
 
     #[test]
