@@ -84,11 +84,11 @@ pub(super) async fn cors(State(app): State<Arc<App>>, request: Request, next: Ne
             let headers = response.headers_mut();
             headers.insert(
                 header::ACCESS_CONTROL_ALLOW_METHODS,
-                HeaderValue::from_static("GET"),
+                HeaderValue::from_static("GET, POST"),
             );
             headers.insert(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
-                HeaderValue::from_static("authorization"),
+                HeaderValue::from_static("authorization, content-type"),
             );
             headers.insert(
                 header::ACCESS_CONTROL_MAX_AGE,

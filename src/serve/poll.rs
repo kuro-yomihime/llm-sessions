@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use time::OffsetDateTime;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::catalog::loader::{Cached, Loader, Remote, body_hits};
 use crate::catalog::query::Query;
@@ -98,6 +98,39 @@ pub(super) fn publish(tx: &watch::Sender<Arc<Snapshot>>, snapshot: Snapshot) {
         *current = Arc::new(snapshot);
         changed
     });
+}
+
+/// A handle to ask the poller for a scan before its timer fires, and to
+/// know when that scan has been published. A delivery that just finished
+/// uses it: the turn the agent wrote must be in the snapshot before the
+/// delivery reports done, or the transcript a client reads next would be
+/// served from a row whose `updated` predates it.
+#[derive(Default)]
+pub(super) struct Rescan {
+    wake: Notify,
+    /// Counts published scans; a waiter subscribes, wakes the poller, and
+    /// returns once the count moves.
+    ticks: watch::Sender<u64>,
+}
+
+impl Rescan {
+    /// Resolves when the poller is asked for an early scan.
+    pub async fn requested(&self) {
+        self.wake.notified().await;
+    }
+
+    /// The poller published a scan.
+    pub fn published(&self) {
+        self.ticks.send_modify(|count| *count += 1);
+    }
+
+    /// Ask for a scan now and wait until one is published, or until
+    /// `patience` runs out: a stuck scan delays a report, never a server.
+    pub async fn now(&self, patience: Duration) {
+        let mut published = self.ticks.subscribe();
+        self.wake.notify_one();
+        let _ = tokio::time::timeout(patience, published.changed()).await;
+    }
 }
 
 /// Transcript facts per session, valid while its `updated` is unchanged.

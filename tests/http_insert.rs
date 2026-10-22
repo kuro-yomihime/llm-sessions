@@ -1,0 +1,286 @@
+#![cfg(all(feature = "serve", feature = "http"))]
+//! `serve --allow-insert` against a real server and a fake `omp` on PATH:
+//! a message goes through the agent's CLI, the agent writes the turn, and
+//! the transcript the client reads after `delivered` already has it.
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+const TOKEN: &str = "fixture-http-insert-token";
+const ORIGIN: &str = "00000000-0000-4000-8000-000000000001";
+
+struct Server {
+    child: Child,
+    url: String,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Stands in for `omp --print --resume ID -- MESSAGE`: appends the user
+/// turn and an answer to the session file, like the agent would, after
+/// `FAKE_OMP_DELAY` seconds. A message of `fail` exits like a broken CLI.
+const FAKE_OMP: &str = r#"#!/bin/sh
+[ "$1" = --print ] && [ "$2" = --resume ] && [ "$4" = -- ] || { echo "bad argv: $*" >&2; exit 2; }
+file="$HOME/.omp/agent/sessions/work/$3.jsonl"
+[ -f "$file" ] || { echo "session not found" >&2; exit 3; }
+sleep "${FAKE_OMP_DELAY:-0}"
+[ "$5" = fail ] && { echo "agent refused"; echo "model unavailable" >&2; exit 3; }
+printf '{"type":"message","id":"m2","timestamp":"2026-01-01T00:00:02Z","message":{"role":"user","content":[{"type":"text","text":"%s"}]}}\n' "$5" >> "$file"
+printf '{"type":"message","id":"m3","timestamp":"2026-01-01T00:00:03Z","message":{"role":"assistant","content":[{"type":"text","text":"echo: %s"}]}}\n' "$5" >> "$file"
+"#;
+
+fn home(root: &Path) -> PathBuf {
+    let home = root.join("home");
+    let state = home.join(".local/state/llm-sessions");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("origin-id"), ORIGIN).unwrap();
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let omp = bin.join("omp");
+    fs::write(&omp, FAKE_OMP).unwrap();
+    fs::set_permissions(&omp, fs::Permissions::from_mode(0o755)).unwrap();
+    home
+}
+
+fn session(home: &Path, id: &str, title: &str) {
+    let store = home.join(".omp/agent/sessions/work");
+    fs::create_dir_all(&store).unwrap();
+    fs::write(store.join(format!("{id}.jsonl")), format!("{}\n{}\n",
+        json!({"type":"session","version":3,"id":id,"timestamp":"2026-01-01T00:00:00Z","cwd":"/workspace","title":title}),
+        json!({"type":"message","id":"m1","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":title}]}})
+    )).unwrap();
+}
+
+fn command(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_llm-sessions"));
+    cmd.env("HOME", home)
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env(
+            "PATH",
+            format!(
+                "{}:/usr/bin:/bin",
+                home.parent().unwrap().join("bin").display()
+            ),
+        )
+        .env_remove("LLMS_TOKEN")
+        .env_remove("LLMS_BIND");
+    cmd
+}
+
+fn server(home: &Path, options: &[&str], delay: &str) -> Server {
+    let log = home.join("server.log");
+    let mut cmd = command(home);
+    cmd.args([
+        "serve",
+        "--bind",
+        "127.0.0.1:0",
+        "--token",
+        TOKEN,
+        // Long: only the rescan a delivery asks for can refresh a row.
+        "--poll-secs",
+        "60",
+    ])
+    .args(options)
+    .env("FAKE_OMP_DELAY", delay)
+    .stdout(Stdio::null())
+    .stderr(fs::File::create(&log).unwrap());
+    let mut child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let text = fs::read_to_string(&log).unwrap();
+        if let Some(address) = text
+            .rsplit_once('\n')
+            .map(|(complete, _)| complete)
+            .unwrap_or_default()
+            .split("on http://")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+        {
+            return Server {
+                child,
+                url: format!("http://{address}"),
+            };
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("server exited {status}: {text}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "server readiness timeout: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn client() -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap()
+}
+
+fn get(server: &Server, path: &str) -> (u16, Value) {
+    let response = client()
+        .get(format!("{}{path}", server.url))
+        .bearer_auth(TOKEN)
+        .send()
+        .unwrap();
+    (response.status().as_u16(), response.json().unwrap())
+}
+
+fn post(server: &Server, id: &str, message: &str) -> (u16, Value) {
+    let response = client()
+        .post(format!("{}/v1/sessions/{id}/messages", server.url))
+        .bearer_auth(TOKEN)
+        .json(&json!({ "message": message }))
+        .send()
+        .unwrap();
+    (response.status().as_u16(), response.json().unwrap())
+}
+
+fn settled(server: &Server, id: u64) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, body) = get(server, &format!("/v1/deliveries/{id}"));
+        assert_eq!(status, 200, "{body}");
+        if body["delivery"]["state"] != "pending" {
+            return body["delivery"].clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "delivery {id} never settled: {body}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn texts(transcript: &Value) -> Vec<String> {
+    transcript["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|turn| turn["blocks"].as_array().unwrap())
+        .filter_map(|block| block["text"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn a_message_reaches_the_agent_and_its_answer_is_readable_on_delivered() {
+    let root = tempfile::tempdir().unwrap();
+    let home = home(root.path());
+    session(&home, "s1", "first question");
+    session(&home, "s2", "another one");
+    let server = server(&home, &["--allow-insert"], "1");
+    assert_eq!(get(&server, "/v1/healthz").1["insert"], true);
+
+    let (status, body) = post(&server, "s1", "run the tests");
+    assert_eq!(status, 202, "{body}");
+    let delivery = &body["delivery"];
+    assert_eq!(delivery["state"], "pending");
+    // The server qualifies its own rows with its origin.
+    assert_eq!(
+        delivery["session"],
+        json!({"id": "s1", "source": "omp", "origin_id": ORIGIN})
+    );
+    assert_eq!(delivery["label"], "omp s1");
+    let id = delivery["id"].as_u64().unwrap();
+
+    // One writer per conversation, across requests; other sessions are free.
+    let (status, body) = post(&server, "s1", "again");
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(post(&server, "s2", "fail").0, 202);
+
+    let done = settled(&server, id);
+    assert_eq!(done["state"], "delivered", "{done}");
+    assert_eq!(done["reason"], Value::Null);
+    assert!(done["finished"].is_string());
+    // Read right away: the rescan happened before the report, so the row's
+    // `updated` moved and the transcript is the one the agent just wrote.
+    let (status, transcript) = get(&server, "/v1/sessions/s1/transcript");
+    assert_eq!(status, 200);
+    assert_eq!(
+        texts(&transcript),
+        ["first question", "run the tests", "echo: run the tests"]
+    );
+    // The first session is free again once its agent exited.
+    assert_eq!(post(&server, "s1", "follow-up").0, 202);
+
+    let failed = settled(&server, 2);
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert_eq!(failed["reason"], "model unavailable");
+    let (_, listed) = get(&server, "/v1/deliveries");
+    let ids: Vec<u64> = listed["deliveries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, [3, 2, 1], "newest first");
+    assert_eq!(get(&server, "/v1/deliveries/9").0, 404);
+}
+
+#[test]
+fn without_the_flag_the_server_stays_read_only() {
+    let root = tempfile::tempdir().unwrap();
+    let home = home(root.path());
+    session(&home, "s1", "first question");
+    let server = server(&home, &[], "0");
+    assert_eq!(get(&server, "/v1/healthz").1["insert"], false);
+    let (status, body) = post(&server, "s1", "hello");
+    assert_eq!(status, 404);
+    assert_eq!(body["error"], "no such route");
+    assert_eq!(get(&server, "/v1/deliveries").0, 404);
+    let (_, transcript) = get(&server, "/v1/sessions/s1/transcript");
+    assert_eq!(texts(&transcript), ["first question"]);
+}
+
+#[test]
+fn allow_insert_is_refused_under_read_only_and_without_a_token() {
+    let root = tempfile::tempdir().unwrap();
+    let home = home(root.path());
+    let output = command(&home)
+        .args([
+            "--read-only",
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--token",
+            TOKEN,
+            "--allow-insert",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--read-only refuses sending messages"),
+        "{stderr}"
+    );
+
+    let output = command(&home)
+        .args([
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--no-auth",
+            "--allow-insert",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--allow-insert"), "{stderr}");
+    assert!(stderr.contains("--no-auth"), "{stderr}");
+}

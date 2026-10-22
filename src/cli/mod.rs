@@ -98,6 +98,10 @@ pub fn run() -> Result<()> {
         Some(Command::Top(args)) => top::run(&home, &args),
         Some(Command::Usage(args)) => report::usage(&home, &args),
         #[cfg(feature = "serve")]
+        Some(Command::Serve(args)) if cli.read_only && args.allow_insert => Err(Error::ReadOnly {
+            what: "sending messages",
+        }),
+        #[cfg(feature = "serve")]
         Some(Command::Serve(args)) => llm_sessions::serve::run(
             &home,
             llm_sessions::serve::Config {
@@ -111,6 +115,7 @@ pub fn run() -> Result<()> {
                 query: args.query,
                 federate: args.federate,
                 cors_origins: args.cors_origins,
+                insert: args.allow_insert,
                 #[cfg(feature = "dashboard")]
                 dashboard: args.dashboard,
             },

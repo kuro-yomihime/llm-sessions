@@ -61,11 +61,18 @@ line here when a module is named after a concept not yet listed.
   (running, idle, waiting for approval or input, failed, done): liveness and
   CPU activity joined with the transcript tail, debounced by `settle`. Needs
   a tier-2 read, so it is derived for watched sessions, never for a listing.
-- **Serve** (`serve`, feature `serve`) — the read-only HTTP/WebSocket API:
-  a poller publishes local-only snapshots by default, or a merged remote
+- **Serve** (`serve`, feature `serve`) — the token-authenticated HTTP/WebSocket
+  API: a poller publishes local-only snapshots by default, or a merged remote
   catalog in explicit gateway mode. Guarded federation requests discover
   under their own branch context. GET routes and one WebSocket, nothing
-  else, so read-only holds by construction rather than by a flag.
+  else, so read-only holds by construction rather than by a flag — until
+  `--allow-insert` mounts the one write, insert mode (`serve::insert`).
+- **Delivery** (`runtime::insert`, `serve::insert`) — one message on its way
+  through an agent CLI, polled until the CLI exits. Over HTTP it is a
+  record (`pending`, `delivered`, `failed`) that turns final only after the
+  poller has rescanned, so the next transcript read shows the agent's turn.
+- **Rescan** (`serve::poll::Rescan`) — the handle that asks the poller for a
+  scan before its timer and reports when one is published.
 - **Federation gateway** — an observer that publishes sessions reached
   through its configured peers as well as its own origin. Access to the
   gateway's catalog is authorized by its server token.
@@ -81,9 +88,14 @@ line here when a module is named after a concept not yet listed.
   delivered off the UI thread through the selected session's `SessionHarness`.
   The family is bound at attachment; its instance configuration negotiates
   transports on each write. OpenClaw uses gateway WS, HTTP, or co-located CLI;
-  Hermes API uses Runs or continuity-capable synchronous chat. Native unattended
-  sessions retain their agent CLI; live-server and exact-owner OMP tmux paths
-  are unchanged. SSH rechecks ownership at the pinned origin. Federation HTTP
+  Hermes API uses Runs or continuity-capable synchronous chat. Every local
+  command route goes through `insert::route`, shared by the TUI's command
+  harnesses and `serve`: one writer per conversation, so a session with a
+  process attached (exact or inferred) goes through
+  `Source::live_insert_command` or the exact-owner OMP tmux pane, or is
+  refused; only an unattended one is resumed with `Source::insert_command`.
+  `serve` takes only that local command route, never a configured gateway
+  harness or SSH. SSH rechecks ownership at the pinned origin. Federation HTTP
   remains read-only and is separate from agent-gateway delivery. The agent
   writes its own history; unknown admission outcomes never trigger fallback.
 - **Query** (`catalog::query`) — the filter grammar and visibility policy shared

@@ -1,4 +1,5 @@
-//! The routes: GET only, plus the one WebSocket upgrade.
+//! The routes: GET only, plus the one WebSocket upgrade — and, only with
+//! `--allow-insert`, the message routes of [`super::insert`].
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -59,20 +60,26 @@ pub(super) struct App {
     pub sources: Vec<SourceId>,
     /// `--cors-origin`: exact origins whose pages may read responses.
     pub cors_origins: Vec<String>,
+    /// `--allow-insert`: the deliveries started over HTTP. `None` mounts
+    /// no write route at all.
+    pub deliveries: Option<Arc<super::insert::Deliveries>>,
     /// `--dashboard`: answer `/` with the web page.
     #[cfg(feature = "dashboard")]
     pub dashboard: bool,
 }
 
 pub(super) fn router(app: Arc<App>) -> Router {
-    let rest = Router::new()
+    let mut rest = Router::new()
         .route("/v1/sessions", get(sessions))
         .route("/v1/hosts", get(hosts))
         .route("/v1/sessions/{id}", get(session))
         .route("/v1/sessions/{id}/transcript", get(transcript))
         .route("/v1/federation/capabilities", get(federation_capabilities))
-        .route("/v1/federation/list", get(federation_list))
-        .route_layer(middleware::from_fn_with_state(app.clone(), auth::bearer));
+        .route("/v1/federation/list", get(federation_list));
+    if app.deliveries.is_some() {
+        rest = rest.merge(super::insert::routes());
+    }
+    let rest = rest.route_layer(middleware::from_fn_with_state(app.clone(), auth::bearer));
     let stream =
         Router::new()
             .route("/v1/stream", get(stream))
@@ -122,7 +129,7 @@ impl ApiError {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized")
     }
 
-    fn internal(message: impl Into<String>) -> Self {
+    pub(super) fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
 }
@@ -139,11 +146,14 @@ fn now() -> String {
         .unwrap_or_default()
 }
 
+/// `insert` says whether `POST /v1/sessions/{id}/messages` exists, so a
+/// client can offer sending only where it works.
 async fn healthz(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "host": app.host,
+        "insert": app.deliveries.is_some(),
     }))
 }
 
@@ -341,14 +351,16 @@ fn find(
 }
 
 #[derive(Deserialize)]
-struct SessionQuery {
+pub(super) struct SessionQuery {
     origin: Option<String>,
     source: Option<String>,
 }
 
 /// The `origin`/`source` query parameters, validated once: a malformed
 /// UUID or agent name is the client's mistake, not a missing session.
-fn qualifiers(params: &SessionQuery) -> Result<(Option<String>, Option<SourceId>), ApiError> {
+pub(super) fn qualifiers(
+    params: &SessionQuery,
+) -> Result<(Option<String>, Option<SourceId>), ApiError> {
     let origin = match &params.origin {
         Some(text) => {
             let id = normalize_origin(text);
@@ -379,7 +391,7 @@ fn qualifiers(params: &SessionQuery) -> Result<(Option<String>, Option<SourceId>
 /// tick. A less-qualified miss stays a miss: only a read that already
 /// names its row pays for discovery, and the refreshed rows passed the
 /// same publication policy, so nothing hidden becomes readable.
-async fn resolve(
+pub(super) async fn resolve(
     app: &Arc<App>,
     id: &str,
     origin: Option<&str>,
@@ -775,6 +787,7 @@ mod tests {
             base: Arc::new(query::Query::parse("")),
             sources: Vec::new(),
             cors_origins: cors_origins.iter().map(|&o| o.to_owned()).collect(),
+            deliveries: None,
             #[cfg(feature = "dashboard")]
             dashboard: true,
         });
@@ -960,11 +973,11 @@ mod tests {
         assert_eq!(allow_origin(&preflight), Some(origin));
         assert_eq!(
             preflight.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
-            "authorization"
+            "authorization, content-type"
         );
         assert_eq!(
             preflight.headers()[header::ACCESS_CONTROL_ALLOW_METHODS],
-            "GET"
+            "GET, POST"
         );
 
         let anonymous = send(
@@ -1041,6 +1054,7 @@ mod tests {
             base: Arc::new(query::Query::parse("")),
             sources: Vec::new(),
             cors_origins: Vec::new(),
+            deliveries: None,
             #[cfg(feature = "dashboard")]
             dashboard: false,
         });

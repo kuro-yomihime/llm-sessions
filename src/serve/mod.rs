@@ -1,8 +1,8 @@
-//! `llm-sessions serve`: this machine's sessions over a token-authenticated,
-//! read-only HTTP and WebSocket API.
+//! `llm-sessions serve`: this machine's sessions over a token-authenticated
+//! HTTP and WebSocket API — read-only unless `--allow-insert`.
 //!
 //! ```text
-//! GET /v1/healthz                       no auth: {"ok", "version", "host"}
+//! GET /v1/healthz                       no auth: {"ok", "version", "host", "insert"}
 //! GET /v1/hosts                         {"hosts": [{"label", "local", "hostname"?}]}
 //! GET /v1/sessions?q=&limit=N&tz=±HH:MM {"serverTime", "tz", "warnings", "sessions": [Row]}
 //! GET /v1/sessions/{id}                 Row
@@ -10,6 +10,11 @@
 //! GET /v1/federation/capabilities       {"version", "origin_id"}: the handshake
 //! GET /v1/federation/list?path=&hops=   FederationScan, guarded like the SSH route
 //! GET /v1/stream                        WebSocket: watched rows as snapshot frames
+//!
+//! --allow-insert only:
+//! POST /v1/sessions/{id}/messages       {"message"} in, 202 {"delivery": Delivery} out
+//! GET /v1/deliveries                    {"deliveries": [Delivery]}, newest first
+//! GET /v1/deliveries/{id}               {"delivery": Delivery}
 //! ```
 //!
 //! `origin`/`source` query parameters qualify the detail routes when
@@ -24,12 +29,19 @@
 //! the transcript tail, and reading every body in a listing would break the
 //! tier-1 rule.
 //!
-//! Read-only by construction, not by a flag: the router registers GET routes
-//! and one WebSocket route, nothing else, so there is no request that
-//! archives, indexes, edits hosts or reaches a terminal. Ids are resolved
-//! against the latest scan and a session is opened through the locator its
-//! own adapter produced; nothing a client sends becomes a path. No resume
-//! command crosses the wire.
+//! A Delivery is `{"id", "session": {"id", "source", "origin_id"}, "label",
+//! "pid", "state", "reason", "started", "finished"}`; `state` is `pending`,
+//! `delivered` or `failed`, and `reason` the agent CLI's last line when it
+//! failed. The `insert` module owns it.
+//!
+//! Read-only by construction, not by a flag: without `--allow-insert` the
+//! router registers GET routes and one WebSocket route, nothing else, so
+//! there is no request that archives, indexes, edits hosts or reaches a
+//! terminal. With it, the one write is the TUI's insert mode — a message
+//! handed to the session's own agent CLI — and nothing else. Ids are
+//! resolved against the latest scan and a session is opened through the
+//! locator its own adapter produced; nothing a client sends becomes a path
+//! or shell text. No resume command crosses the wire.
 //!
 //! Architecture: one poller owns a [`Loader`] and a persistent [`Fleet`],
 //! rescans on a timer on a blocking thread, and publishes an immutable
@@ -43,6 +55,7 @@ mod auth;
 mod cors;
 #[cfg(feature = "dashboard")]
 mod dashboard;
+mod insert;
 mod poll;
 mod router;
 mod stream;
@@ -90,6 +103,8 @@ pub struct Config {
     /// Browser origins, from [`parse_origin`], allowed to call the API
     /// cross-origin. Empty for none; refused together with `no_auth`.
     pub cors_origins: Vec<String>,
+    /// `--allow-insert`: mount the message routes. Needs a token.
+    pub insert: bool,
     /// `--dashboard`: serve the web page at `/`.
     #[cfg(feature = "dashboard")]
     pub dashboard: bool,
@@ -101,6 +116,12 @@ pub fn run(home: &Path, mut config: Config) -> Result<()> {
     if token.is_none() && !config.cors_origins.is_empty() {
         return Err(Error::Serve(
             "--cors-origin needs --token: an allowed page would read every transcript without one"
+                .into(),
+        ));
+    }
+    if token.is_none() && config.insert {
+        return Err(Error::Serve(
+            "--allow-insert needs --token: anything that can reach the port would be able to message every agent"
                 .into(),
         ));
     }
@@ -155,16 +176,37 @@ async fn serve(home: &Path, config: Config, token: Option<String>) -> Result<()>
     let listed = first.sessions.len();
     let (tx, rx) = watch::channel(Arc::new(first));
     let (stop, stopped) = watch::channel(false);
-    tokio::spawn(poll_forever(poller, tx, config.poll, stopped.clone()));
+    let rescan = Arc::new(poll::Rescan::default());
+    tokio::spawn(poll_forever(
+        poller,
+        tx,
+        config.poll,
+        rescan.clone(),
+        stopped.clone(),
+    ));
+    let deliveries = config.insert.then(|| {
+        let deliveries = Arc::new(insert::Deliveries::default());
+        tokio::spawn(insert::reap_forever(
+            deliveries.clone(),
+            rescan,
+            stopped.clone(),
+        ));
+        deliveries
+    });
 
     let host = config.host_name.clone().unwrap_or_else(system_hostname);
     eprintln!(
-        "llm-sessions: serving {listed} session(s) on http://{address} as {host:?}, auth {}, {}",
+        "llm-sessions: serving {listed} session(s) on http://{address} as {host:?}, auth {}, {}{}",
         if token.is_some() { "by token" } else { "OFF" },
         if config.federate {
             "federation gateway"
         } else {
             "local-only"
+        },
+        if config.insert {
+            ", inserts allowed"
+        } else {
+            ""
         },
     );
     let app = Arc::new(router::App {
@@ -180,6 +222,7 @@ async fn serve(home: &Path, config: Config, token: Option<String>) -> Result<()>
         base,
         sources: config.sources.clone(),
         cors_origins: config.cors_origins.clone(),
+        deliveries,
         #[cfg(feature = "dashboard")]
         dashboard: config.dashboard,
     });
@@ -195,12 +238,13 @@ async fn serve(home: &Path, config: Config, token: Option<String>) -> Result<()>
         .map_err(|e| Error::Serve(e.to_string()))
 }
 
-/// Rescan every `every`, publishing each result. A panicking scan costs one
-/// tick, never the server.
+/// Rescan every `every`, or sooner when `rescan` asks, publishing each
+/// result. A panicking scan costs one tick, never the server.
 async fn poll_forever(
     mut poller: poll::Poller,
     tx: watch::Sender<Arc<poll::Snapshot>>,
     every: Duration,
+    rescan: Arc<poll::Rescan>,
     mut stopped: watch::Receiver<bool>,
 ) {
     let mut interval = tokio::time::interval(every);
@@ -209,6 +253,7 @@ async fn poll_forever(
     loop {
         tokio::select! {
             _ = interval.tick() => {}
+            () = rescan.requested() => interval.reset(),
             _ = stopped.changed() => return,
         }
         let joined = tokio::task::spawn_blocking(move || {
@@ -222,7 +267,10 @@ async fn poll_forever(
         };
         poller = back;
         match out {
-            Ok(snapshot) => poll::publish(&tx, snapshot),
+            Ok(snapshot) => {
+                poll::publish(&tx, snapshot);
+                rescan.published();
+            }
             Err(_) => eprintln!("llm-sessions: a scan panicked; retrying next tick"),
         }
     }

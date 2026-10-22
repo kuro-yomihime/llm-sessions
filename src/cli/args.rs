@@ -386,19 +386,24 @@ const MAX_STATUS_WINDOW_HOURS: u64 = 100 * 365 * 24;
 #[cfg(feature = "serve")]
 #[derive(Clone, clap::Args)]
 #[command(after_long_help = "Routes, all GET:\n  \
-    /v1/healthz                    liveness probe, no token\n  \
+    /v1/healthz                    liveness probe, no token; `insert` says whether sending is on\n  \
     /v1/sessions?q=QUERY&limit=N   rows as `list --json`, plus a derived `status`\n  \
     /v1/sessions/ID                one row; ID may be a unique prefix\n  \
     /v1/sessions/ID/transcript     the bytes of `show ID --json`\n  \
     /v1/federation/capabilities    this server's stable origin identity\n  \
     /v1/federation/list?path=P&hops=H   guarded federation discovery (see --federate)\n  \
     /v1/stream                     WebSocket: live and recent rows, pushed on change\n\n\
-    Read-only by construction: no route archives, indexes, edits hosts, or\n\
-    reaches a terminal. Clients send `Authorization: Bearer TOKEN`; /v1/stream\n\
-    also takes `?token=TOKEN`. There is no TLS: off loopback, put a TLS\n\
-    reverse proxy in front.\n\n\
+    With --allow-insert, also:\n  \
+    POST /v1/sessions/ID/messages  {\"message\": TEXT}: send one message as the TUI's `i` does;\n  \
+                                   202 with a delivery record, the answer lands in the transcript\n  \
+    /v1/deliveries, /v1/deliveries/ID   what became of each sent message\n\n\
+    Read-only by construction: without --allow-insert no route archives,\n\
+    indexes, edits hosts, or reaches a terminal. Clients send\n\
+    `Authorization: Bearer TOKEN`; /v1/stream also takes `?token=TOKEN`.\n\
+    There is no TLS: off loopback, put a TLS reverse proxy in front.\n\n\
     Browser pages on another origin need --cors-origin; preflights from a\n\
-    listed origin are answered without the token, every GET still needs it.\n\n\
+    listed origin are answered without the token, every other request\n\
+    still needs it.\n\n\
     Federation is opt-in: without --federate the server lists this machine\n\
     only and never contacts a peer, even with hosts configured.")]
 pub struct ServeArgs {
@@ -450,6 +455,12 @@ pub struct ServeArgs {
           value_parser = llm_sessions::serve::parse_origin, conflicts_with = "no_auth")]
     pub cors_origins: Vec<String>,
 
+    /// Also accept messages for local sessions (POST /v1/sessions/ID/messages),
+    /// delivered through the agent's own CLI like the TUI's `i`. Needs
+    /// --token; refused under --read-only.
+    #[arg(long, conflicts_with = "no_auth")]
+    pub allow_insert: bool,
+
     /// Also serve the web dashboard at `/`. The page holds no data; open
     /// it as /#token=TOKEN and it calls the API with that token.
     #[cfg(feature = "dashboard")]
@@ -474,7 +485,8 @@ impl std::fmt::Debug for ServeArgs {
             .field("sources", &self.sources)
             .field("query", &self.query)
             .field("federate", &self.federate)
-            .field("cors_origins", &self.cors_origins);
+            .field("cors_origins", &self.cors_origins)
+            .field("allow_insert", &self.allow_insert);
         #[cfg(feature = "dashboard")]
         debug.field("dashboard", &self.dashboard);
         debug.finish()
@@ -651,6 +663,7 @@ mod tests {
             query: None,
             federate: false,
             cors_origins: Vec::new(),
+            allow_insert: false,
             #[cfg(feature = "dashboard")]
             dashboard: false,
         };

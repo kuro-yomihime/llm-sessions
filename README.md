@@ -78,7 +78,7 @@ llm-sessions digest --since 24h  # recent activity by project
 llm-sessions top                 # one row per running agent
 llm-sessions usage --by workspace --since 7d   # also: model, agent, day
 llm-sessions archive <id>        # --undo restores
-llm-sessions serve --token <t>   # read-only HTTP/WebSocket API
+llm-sessions serve --token <t>   # HTTP/WebSocket API; --allow-insert also takes messages
 llm-sessions hosts               # remote hosts, pinned origins, transports (--json)
 llm-sessions sources             # this machine's stores and scan costs (--json)
 llm-sessions doctor              # diagnostics (--json)
@@ -275,17 +275,26 @@ LLMS_TOKEN=$(openssl rand -hex 32) llm-sessions serve --bind 0.0.0.0:8787
 curl -H "Authorization: Bearer $LLMS_TOKEN" 'http://host:8787/v1/sessions?q=live:yes'
 ```
 
-| Route (all `GET`) | Returns |
+| Route (`GET` unless noted) | Returns |
 |---|---|
-| `/v1/healthz` | version and host, no token |
+| `/v1/healthz` | version and host, no token; `insert` says whether messages are accepted |
 | `/v1/hosts` | the labels `host:` can name: `local` (with its hostname, `local: true`), then peers (`local: false`, even one named `local`) |
 | `/v1/sessions?q=<query>&limit=N&tz=+02:00` | `list --json` rows plus `status`, running first then newest; `warnings` for filters that cannot match as written; `tz` is the UTC offset calendar words use (default UTC; send `+` as `%2B`) |
 | `/v1/sessions/<id>` | one row |
 | `/v1/sessions/<id>/transcript` | `show <id> --json` |
 | `/v1/stream` | WebSocket snapshots on change, ping every 20 s |
 | `/v1/federation/*` | peer discovery for other `llm-sessions` instances |
+| `POST /v1/sessions/<id>/messages` | `--allow-insert` only: `{"message": "…"}` sends one message as `i` does; `202` with a delivery record |
+| `/v1/deliveries`, `/v1/deliveries/<id>` | `--allow-insert` only: every sent message, newest first, with `state` `pending`, `delivered` or `failed` |
 
-- Read-only: no writes, no resume.
+- Read-only by default: no writes, no resume. `--allow-insert` adds the
+  one write above — a message handed to the session's own agent CLI, with
+  the TUI's rules (one writer per conversation; subagents refused) checked
+  against `/proc` at request time. It needs `--token` and is refused under
+  `--read-only`.
+- A delivery turns `delivered` only after the server has rescanned, so the
+  transcript read next contains the agent's answer. A second message to a
+  session whose delivery is still pending gets `409`.
 - Token required (≥16 chars). `--no-auth` works on loopback only.
 - No TLS: put a reverse proxy in front when off loopback.
 - `--cors-origin <url>` allows a browser page on another origin.
