@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use crate::error::{Error, Result};
 use crate::federation::Capabilities;
 use crate::model::normalize_origin;
-use crate::source::remote::{Host, Transport};
+use crate::source::remote::{Host, OriginInit, Transport};
 
 /// Newest transcripts considered per source per host. A fleet machine holds
 /// thousands; the interesting ones are the recent ones, and every extra path
@@ -41,24 +41,33 @@ exit 0
 
 /// Run over SSH on stdin, where a non-login shell may have a restricted PATH.
 /// Pure POSIX `sh`, so a peer needs no `llm-sessions` binary of any version:
-/// keep a valid existing identity, generate one when the marker is missing
-/// (or malformed, which locks the peer out just the same), and replace even a
-/// valid one only when `force` was asked for. Creation never clobbers — a
-/// concurrent initializer (the peer's own newer binary, say) may win, and
-/// whoever's file persisted is authoritative. Repair never clobbers either:
-/// runs publish one at a time under `origin-id.lock`, the malformed marker is
-/// renamed aside, and if what moved turns out to be a valid identity
-/// published since the last read, it is put back.
+/// keep a valid existing identity and generate one when the marker is
+/// missing. A malformed marker is reported unless `mode` is `repair`, which
+/// replaces it, or `force`, which replaces any marker, valid or not.
+///
+/// Only `force` ever clobbers. A concurrent initializer (the peer's own newer
+/// binary, say) may win at any moment, even after this script's last read,
+/// and whoever's file persisted is authoritative. Repair therefore takes no
+/// lock: it renames the marker aside, and publishes its own identity with a
+/// no-clobber `ln` only when what it moved is still malformed; a valid
+/// identity published since the read is linked back instead. A run that
+/// finds the name vacant after it saw a marker there never fills it: the
+/// vacancy is a concurrent repair's, so it waits it out, linking back any
+/// valid identity found aside. The exit trap restores on a catchable signal;
+/// a run killed outright is cleaned up by the next one, which links back any
+/// valid identity left aside, drops the rest, and fills a vacancy left behind
+/// after a few seconds, so no state goes stale and no displaced identity is
+/// lost.
 const INIT_ORIGIN_SCRIPT: &str = r#"state="${XDG_STATE_HOME:-$HOME/.local/state}"
 dir="$state/llm-sessions"
 marker="$dir/origin-id"
 read_origin() {
-    origin=$(cat "${1:-$marker}" 2>/dev/null) || origin=
+    # `found` tells a missing file from an empty one in the same read.
+    if origin=$(cat "${1:-$marker}" 2>/dev/null); then found=yes; else found= origin=; fi
     # Trim surrounding whitespace only; embedded whitespace remains invalid.
     origin=${origin#"${origin%%[![:space:]]*}"}
     origin=${origin%"${origin##*[![:space:]]}"}
 }
-read_origin
 valid() {
     case "$1" in
         ????????-????-????-????-????????????) ;;
@@ -68,7 +77,30 @@ valid() {
     [ ${#hex} -eq 32 ] || return 1
     case "$hex" in *[!0-9a-f]*) return 1 ;; esac
 }
-if valid "$origin" && [ "$force" != yes ]; then
+# Link back any valid identity a repair moved aside (no-clobber, so racing
+# its live owner doing the same is harmless) and drop it once the marker
+# holds a valid identity; drop a malformed one. This also sweeps up after a
+# repair killed outright.
+sweep() {
+    for stale in "$marker".init.*.old; do
+        [ -f "$stale" ] || continue
+        read_origin "$stale"
+        if valid "$origin"; then
+            ln "$stale" "$marker" 2>/dev/null
+            read_origin
+            valid "$origin" || continue
+        fi
+        rm -f "$stale"
+    done
+    read_origin
+}
+sweep
+# A temporary file is dropped only once a day old: a live run owns it.
+find "$dir" -name 'origin-id.init.??????' -type f -mtime +0 -exec rm -f {} + 2>/dev/null
+# Whether the marker existed at the start: a vacancy found later belongs to a
+# concurrent repair, not to us.
+existed=$found
+if valid "$origin" && [ "$mode" != force ]; then
     printf 'origin:%s\n' "$(printf '%s' "$origin" | tr 'ABCDEF' 'abcdef')"
     exit 0
 fi
@@ -92,50 +124,63 @@ case $(printf '%s' "$d" | cut -c1) in
 esac
 uuid="$a-$b-$c-$d-$e"
 mkdir -p "$dir" || { echo "origin init: cannot create $dir" >&2; exit 1; }
-# Publish complete files only. A marker created after our initial read wins.
+# Publish complete files only. Without force nothing is clobbered: a marker
+# created after our initial read wins, and a malformed one is replaced only
+# by repair.
 tmp=$(mktemp "$marker.init.XXXXXX") || exit 1
 aside="$tmp.old"
-lock="$marker.lock"
-locked=
-trap 'rm -f "$tmp" "$aside"; [ -z "$locked" ] || rmdir "$lock"' 0
+restore() {
+    # A valid identity is never discarded once moved aside: link it back.
+    if [ -e "$aside" ]; then
+        read_origin "$aside"
+        if valid "$origin"; then ln "$aside" "$marker" 2>/dev/null || :; fi
+    fi
+    rm -f "$aside"
+}
+trap 'restore; rm -f "$tmp"' 0
 trap 'exit 1' 1 2 13 15
 if ! printf '%s\n' "$uuid" > "$tmp"; then
     echo "origin init: cannot write $tmp" >&2
     exit 1
 fi
-# Runs of this script publish one at a time, so none can move aside a
-# marker another just published. The peer's own binary only ever creates a
-# missing marker without clobbering, which needs no turn.
-tries=0
-until mkdir "$lock" 2>/dev/null; do
-    tries=$((tries + 1))
-    if [ "$tries" -ge 100 ]; then
-        echo "origin init: $lock is held by another initializer; remove it if none is running" >&2
-        exit 1
-    fi
-    sleep 0.1 2>/dev/null || sleep 1
-done
-locked=yes
-read_origin
-if valid "$origin" && [ "$force" != yes ]; then
-    :
-elif [ "$force" = yes ]; then
+if [ "$mode" = force ]; then
     mv -f "$tmp" "$marker" || exit 1
+    read_origin
 else
-    # Rename is atomic, so whatever is moved is exactly what gets judged.
-    if mv "$marker" "$aside" 2>/dev/null; then
+    # Fill a vacant name only when the marker was missing from the start or
+    # this run vacated it itself by moving a malformed marker aside; never
+    # while a concurrent repair holds it vacant, maybe to put back an
+    # identity it displaced.
+    own=
+    read_origin
+    if [ -z "$found" ]; then
+        [ -n "$existed" ] || own=yes
+    elif [ "$mode" = repair ] && ! valid "$origin" && mv "$marker" "$aside" 2>/dev/null; then
         read_origin "$aside"
-        if valid "$origin"; then
-            ln "$aside" "$marker" 2>/dev/null || :
-        fi
+        valid "$origin" || own=yes
+        restore
     fi
-    ln "$tmp" "$marker" 2>/dev/null || :
+    sweep
+    if [ -n "$own" ] && [ -z "$found" ]; then
+        ln "$tmp" "$marker" 2>/dev/null || :
+        read_origin
+    fi
+    # Wait out a vacancy another repair holds. Should its owner have been
+    # killed outright, fill it ourselves after a few seconds.
+    tries=0
+    while [ -z "$found" ]; do
+        tries=$((tries + 1))
+        if [ $tries -gt 5 ]; then
+            ln "$tmp" "$marker" 2>/dev/null || :
+            read_origin
+            break
+        fi
+        sleep 1
+        sweep
+    done
 fi
-read_origin
-rmdir "$lock"
-locked=
 if ! valid "$origin"; then
-    echo "origin init: $marker does not hold a UUID" >&2
+    echo "origin init: $marker does not hold a UUID; rerun with \`hosts refresh --init --repair\` to replace it" >&2
     exit 1
 fi
 printf 'origin:%s\n' "$(printf '%s' "$origin" | tr 'ABCDEF' 'abcdef')"
@@ -212,13 +257,15 @@ impl Host {
         }
     }
 
-    /// The origin-init script, with `force` bound and a configured home's
+    /// The origin-init script, with its `mode` bound and a configured home's
     /// namespace exported ahead of it, exactly as the probe script does.
-    fn init_script(&self, force: bool) -> String {
-        let script = format!(
-            "force={}\n{INIT_ORIGIN_SCRIPT}",
-            if force { "yes" } else { "no" }
-        );
+    fn init_script(&self, init: OriginInit) -> String {
+        let mode = match init {
+            OriginInit::Create => "create",
+            OriginInit::Repair => "repair",
+            OriginInit::Force => "force",
+        };
+        let script = format!("mode={mode}\n{INIT_ORIGIN_SCRIPT}");
         match self.configured_home() {
             Some(home) => {
                 let environment = home_environment(home);
@@ -232,8 +279,8 @@ impl Host {
     /// Create or replace the peer's origin-id marker over the connection and
     /// return the identity that resulted. The reply is parsed like the
     /// probe's, so a login profile's noise cannot masquerade as an origin.
-    pub(super) fn ssh_init_origin(&self, force: bool) -> Result<String> {
-        let raw = self.ssh_script(&self.init_script(force))?;
+    pub(super) fn ssh_init_origin(&self, init: OriginInit) -> Result<String> {
+        let raw = self.ssh_script(&self.init_script(init))?;
         raw.lines()
             .map(str::trim)
             .find_map(|line| {
@@ -300,7 +347,7 @@ impl Host {
                     .ok_or_else(|| "host reported no home directory".to_string())?;
                 let origin_id = origin_id.ok_or_else(|| {
                     format!(
-                        "canonical origin identity unavailable: missing or malformed origin-id marker under $XDG_STATE_HOME (default ~/.local/state)/llm-sessions; run `llm-sessions hosts refresh --init {}` to generate one on the peer",
+                        "canonical origin identity unavailable: missing or malformed origin-id marker under $XDG_STATE_HOME (default ~/.local/state)/llm-sessions; run `llm-sessions hosts refresh --init {}` to generate one on the peer (add --repair to replace a malformed one)",
                         self.name()
                     )
                 })?;
@@ -721,15 +768,19 @@ fi
         })
     }
 
-    fn run_init(host: &Host, force: bool, home: &std::path::Path) -> String {
-        let output = Command::new("/bin/sh")
+    fn init_output(host: &Host, init: OriginInit, home: &std::path::Path) -> std::process::Output {
+        Command::new("/bin/sh")
             .arg("-c")
-            .arg(host.init_script(force))
+            .arg(host.init_script(init))
             .env("HOME", home)
             .env("PATH", "/usr/bin:/bin")
             .env_remove("XDG_STATE_HOME")
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn run_init(host: &Host, init: OriginInit, home: &std::path::Path) -> String {
+        let output = init_output(host, init, home);
         assert!(
             output.status.success(),
             "{}",
@@ -742,6 +793,32 @@ fi
             .to_owned()
     }
 
+    /// Run the init script behind `shims`, shell functions that shadow the
+    /// commands it publishes with to stage a concurrent writer or a kill.
+    fn shimmed_init(
+        host: &Host,
+        init: OriginInit,
+        home: &std::path::Path,
+        shims: &str,
+    ) -> std::process::Output {
+        Command::new("/bin/sh")
+            .args(["-c", &format!("{shims}\n{}", host.init_script(init))])
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .env_remove("XDG_STATE_HOME")
+            .output()
+            .unwrap()
+    }
+
+    /// Everything in the marker's directory except the marker itself.
+    fn leftovers(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != "origin-id")
+            .collect()
+    }
+
     #[test]
     fn init_preserves_an_identity_created_after_its_initial_read() {
         let peer = tempfile::tempdir().unwrap();
@@ -750,7 +827,7 @@ fi
         // Pause at directory creation by publishing the competing winner there.
         let script = format!(
             "mkdir() {{ command mkdir \"$@\" || return; if [ \"$1\" = -p ]; then printf '%s\\n' '{winner}' > \"$2/origin-id\"; fi; }}\n{}",
-            host.init_script(false)
+            host.init_script(OriginInit::Create)
         );
         let output = Command::new("/bin/sh")
             .args(["-c", &script])
@@ -769,123 +846,190 @@ fi
     /// The race the review reproduced: a competing initializer publishes its
     /// identity after this script's last read, just before it publishes its
     /// own. Without `force`, publication is no-clobber, so the winner stands
-    /// whether the marker started missing or malformed.
+    /// whether the marker started missing or (for a repair) malformed — and a
+    /// repair that moved the winner aside links it back. A plain init never
+    /// publishes over a malformed marker at all, so it has no such race.
     #[test]
     fn init_preserves_an_identity_published_after_its_final_read() {
         let winner = "00000000-0000-4000-8000-0000000000aa";
-        for initial in [None, Some("not a uuid\n")] {
-            let peer = tempfile::tempdir().unwrap();
-            let host = ssh_host("worker", None);
-            let dir = peer.path().join(".local/state/llm-sessions");
-            if let Some(initial) = initial {
-                std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(dir.join("origin-id"), initial).unwrap();
+        for init in [OriginInit::Create, OriginInit::Repair] {
+            for initial in [None, Some("not a uuid\n")] {
+                if matches!(init, OriginInit::Create) && initial.is_some() {
+                    continue;
+                }
+                let peer = tempfile::tempdir().unwrap();
+                let host = ssh_host("worker", None);
+                let dir = peer.path().join(".local/state/llm-sessions");
+                if let Some(initial) = initial {
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("origin-id"), initial).unwrap();
+                }
+                // Whichever publisher runs, the winner lands immediately before it.
+                let publish_first =
+                    format!("printf '%s\\n' '{winner}' > \"$dir/origin-id\"; command \"$@\"");
+                let output = shimmed_init(
+                    &host,
+                    init,
+                    peer.path(),
+                    &format!(
+                        "ln() {{ set -- ln \"$@\"; {publish_first}; }}\nmv() {{ set -- mv \"$@\"; {publish_first}; }}"
+                    ),
+                );
+                assert!(output.status.success(), "{init:?} {initial:?}: {output:?}");
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("origin-id")).unwrap(),
+                    format!("{winner}\n"),
+                    "{init:?} {initial:?}"
+                );
+                assert_eq!(
+                    String::from_utf8(output.stdout).unwrap().trim(),
+                    format!("origin:{winner}")
+                );
+                assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
             }
-            // Whichever publisher runs, the winner lands immediately before it.
-            let publish_first =
-                format!("printf '%s\\n' '{winner}' > \"$dir/origin-id\"; command \"$@\"");
-            let script = format!(
-                "ln() {{ set -- ln \"$@\"; {publish_first}; }}\nmv() {{ set -- mv \"$@\"; {publish_first}; }}\n{}",
-                host.init_script(false)
-            );
-            let output = Command::new("/bin/sh")
-                .args(["-c", &script])
-                .env("HOME", peer.path())
-                .env_remove("XDG_STATE_HOME")
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{initial:?}: {output:?}");
-            assert_eq!(
-                std::fs::read_to_string(dir.join("origin-id")).unwrap(),
-                format!("{winner}\n"),
-                "{initial:?}"
-            );
-            assert_eq!(
-                String::from_utf8(output.stdout).unwrap().trim(),
-                format!("origin:{winner}")
-            );
         }
     }
 
+    /// The window lock-free repair has to close: a concurrent initializer
+    /// publishes a valid identity after repair read the marker as malformed,
+    /// and repair then moves that identity aside. It must put it back and
+    /// never publish its own over it.
     #[test]
-    fn repair_preserves_an_identity_published_after_its_final_read() {
+    fn repair_links_back_a_winner_it_moved_aside() {
+        let winner = "00000000-0000-4000-8000-0000000000aa";
         let peer = tempfile::tempdir().unwrap();
         let host = ssh_host("worker", None);
-        let marker = peer.path().join(".local/state/llm-sessions/origin-id");
-        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
-        std::fs::write(&marker, "not a uuid\n").unwrap();
-        let winner = "00000000-0000-4000-8000-0000000000aa";
-        // The first `mv` is the repair's publication step, after every read:
-        // a concurrent initializer's valid marker lands just before it.
-        let script = format!(
-            "mv() {{ [ -n \"$raced\" ] || {{ raced=1; printf '%s\\n' '{winner}' > \"$marker\"; }}; command mv \"$@\"; }}\n{}",
-            host.init_script(false)
+        let dir = peer.path().join(".local/state/llm-sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("origin-id"), "not a uuid\n").unwrap();
+        // The winner replaces the malformed marker just before repair's move.
+        let shims = format!(
+            "mv() {{ rm -f \"$dir/origin-id\"; printf '%s\\n' '{winner}' > \"$dir/winner\"; command ln \"$dir/winner\" \"$dir/origin-id\"; rm -f \"$dir/winner\"; command mv \"$@\"; }}"
         );
-        let output = Command::new("/bin/sh")
-            .args(["-c", &script])
-            .env("HOME", peer.path())
-            .env_remove("XDG_STATE_HOME")
-            .output()
-            .unwrap();
+        let output = shimmed_init(&host, OriginInit::Repair, peer.path(), &shims);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(crate::federation::read_origin(peer.path()).unwrap(), winner);
         assert_eq!(
             String::from_utf8(output.stdout).unwrap().trim(),
             format!("origin:{winner}")
         );
-        let leftovers: Vec<_> = std::fs::read_dir(marker.parent().unwrap())
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+    }
+
+    /// A repair killed right after moving the marker aside leaves nothing
+    /// behind: a malformed marker is simply gone (the next init creates
+    /// one), and a valid identity it displaced is linked back.
+    #[test]
+    fn a_killed_repair_leaves_no_stale_state() {
+        let winner = "00000000-0000-4000-8000-0000000000aa";
+        for publish in [None, Some(winner)] {
+            let peer = tempfile::tempdir().unwrap();
+            let host = ssh_host("worker", None);
+            let dir = peer.path().join(".local/state/llm-sessions");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("origin-id"), "not a uuid\n").unwrap();
+            let publish = publish.map_or_else(String::new, |winner| {
+                format!("printf '%s\\n' '{winner}' > \"$dir/origin-id\"; ")
+            });
+            let shims = format!("mv() {{ {publish}command mv \"$@\"; kill -TERM $$; }}");
+            let output = shimmed_init(&host, OriginInit::Repair, peer.path(), &shims);
+            assert!(!output.status.success(), "{output:?}");
+            assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+            if publish.is_empty() {
+                assert!(!dir.join("origin-id").exists());
+                let created = run_init(&host, OriginInit::Create, peer.path());
+                assert!(crate::federation::valid_origin(&created));
+            } else {
+                assert_eq!(crate::federation::read_origin(peer.path()).unwrap(), winner);
+            }
+        }
+    }
+
+    /// A run killed outright (SIGKILL, power loss) runs no trap. The next
+    /// run links back an identity it left aside instead of generating a new
+    /// one, and drops its leftovers; a live run's fresh temporary file stays.
+    #[test]
+    fn init_recovers_from_a_run_killed_outright() {
+        let winner = "00000000-0000-4000-8000-0000000000aa";
+        let peer = tempfile::tempdir().unwrap();
+        let host = ssh_host("worker", None);
+        let dir = peer.path().join(".local/state/llm-sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("origin-id.init.AAAAAA.old"), format!("{winner}\n")).unwrap();
+        std::fs::write(dir.join("origin-id.init.BBBBBB.old"), "not a uuid\n").unwrap();
+        let killed = dir.join("origin-id.init.CCCCCC");
+        std::fs::write(&killed, "00000000-0000-4000-8000-0000000000bb\n").unwrap();
+        let days_ago = std::time::SystemTime::now() - std::time::Duration::from_hours(48);
+        std::fs::File::options()
+            .write(true)
+            .open(&killed)
             .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .filter(|name| name != "origin-id")
-            .collect();
-        assert!(leftovers.is_empty(), "{leftovers:?}");
+            .set_modified(days_ago)
+            .unwrap();
+        let live = dir.join("origin-id.init.DDDDDD");
+        std::fs::write(&live, "").unwrap();
+
+        assert_eq!(run_init(&host, OriginInit::Create, peer.path()), winner);
+        assert_eq!(crate::federation::read_origin(peer.path()).unwrap(), winner);
+        assert_eq!(leftovers(&dir), vec![live.file_name().unwrap().to_owned()]);
     }
 
     #[test]
-    fn concurrent_repairs_agree_on_one_identity() {
+    fn concurrent_initializers_agree_on_one_identity() {
         let host = ssh_host("worker", None);
-        let script = host.init_script(false);
-        for _ in 0..5 {
-            let peer = tempfile::tempdir().unwrap();
-            let marker = peer.path().join(".local/state/llm-sessions/origin-id");
-            std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
-            std::fs::write(&marker, "not a uuid\n").unwrap();
-            let children: Vec<_> = (0..8)
-                .map(|_| {
-                    Command::new("/bin/sh")
-                        .args(["-c", &script])
-                        .env("HOME", peer.path())
-                        .env("PATH", "/usr/bin:/bin")
-                        .env_remove("XDG_STATE_HOME")
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .spawn()
-                        .unwrap()
-                })
-                .collect();
-            let reported: Vec<_> = children
-                .into_iter()
-                .map(|child| child.wait_with_output().unwrap())
-                .collect();
-            let persisted = crate::federation::read_origin(peer.path()).unwrap();
-            for output in reported {
-                assert!(output.status.success(), "{output:?}");
-                assert_eq!(
-                    String::from_utf8(output.stdout).unwrap().trim(),
-                    format!("origin:{persisted}"),
-                    "every run reports the identity that persisted"
-                );
+        // Plain initializers race from a missing marker, repairs from a
+        // malformed one.
+        for (init, initial) in [
+            (OriginInit::Create, None),
+            (OriginInit::Repair, None),
+            (OriginInit::Repair, Some("not a uuid\n")),
+        ] {
+            let script = host.init_script(init);
+            for _ in 0..5 {
+                let peer = tempfile::tempdir().unwrap();
+                let dir = peer.path().join(".local/state/llm-sessions");
+                if let Some(initial) = initial {
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("origin-id"), initial).unwrap();
+                }
+                let children: Vec<_> = (0..8)
+                    .map(|_| {
+                        Command::new("/bin/sh")
+                            .args(["-c", &script])
+                            .env("HOME", peer.path())
+                            .env("PATH", "/usr/bin:/bin")
+                            .env_remove("XDG_STATE_HOME")
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped())
+                            .spawn()
+                            .unwrap()
+                    })
+                    .collect();
+                let reported: Vec<_> = children
+                    .into_iter()
+                    .map(|child| child.wait_with_output().unwrap())
+                    .collect();
+                let persisted = crate::federation::read_origin(peer.path()).unwrap();
+                for output in reported {
+                    assert!(output.status.success(), "{init:?}: {output:?}");
+                    assert_eq!(
+                        String::from_utf8(output.stdout).unwrap().trim(),
+                        format!("origin:{persisted}"),
+                        "{init:?}: every run reports the identity that persisted"
+                    );
+                }
+                assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
             }
         }
     }
 
     #[test]
-    fn init_generates_a_v4_marker_keeps_it_and_replaces_it_only_by_force() {
+    fn init_generates_a_v4_marker_keeps_it_and_replaces_it_only_by_repair_or_force() {
         let peer = tempfile::tempdir().unwrap();
         let host = ssh_host("worker", None);
         let marker = peer.path().join(".local/state/llm-sessions/origin-id");
 
-        let generated = run_init(&host, false, peer.path());
+        let generated = run_init(&host, OriginInit::Create, peer.path());
         assert!(crate::federation::valid_origin(&generated));
         assert_eq!(generated.as_bytes()[14], b'4', "UUID version nibble");
         assert!(matches!(generated.as_bytes()[19], b'8'..=b'b'), "variant");
@@ -893,37 +1037,56 @@ fi
         let mode = std::fs::metadata(&marker).unwrap().permissions();
         assert_eq!(mode.mode() & 0o777, 0o600);
 
-        // A valid identity is stable: reruns report it, never roll it.
-        assert_eq!(run_init(&host, false, peer.path()), generated);
-        for padded in [format!(" {generated} \n"), format!("{generated}\r\n")] {
-            std::fs::write(&marker, padded).unwrap();
-            assert_eq!(run_init(&host, false, peer.path()), generated);
-            assert_eq!(
-                crate::federation::read_origin(peer.path()).unwrap(),
-                generated
-            );
+        // A valid identity is stable: reruns report it, never roll it, and
+        // repair leaves it alone too.
+        for init in [OriginInit::Create, OriginInit::Repair] {
+            assert_eq!(run_init(&host, init, peer.path()), generated);
+            for padded in [format!(" {generated} \n"), format!("{generated}\r\n")] {
+                std::fs::write(&marker, &padded).unwrap();
+                assert_eq!(run_init(&host, init, peer.path()), generated);
+                assert_eq!(std::fs::read_to_string(&marker).unwrap(), padded);
+            }
         }
-        std::fs::write(&marker, format!("{generated}\ntrailing garbage\n")).unwrap();
-        let recovered = run_init(&host, false, peer.path());
-        assert_eq!(
-            crate::federation::read_origin(peer.path()).unwrap(),
-            recovered
-        );
-        assert_ne!(recovered, generated);
+        let mut repaired = generated.clone();
+        for malformed in [
+            format!("{generated}\ntrailing garbage\n"),
+            "not a uuid\n".to_owned(),
+            String::new(),
+        ] {
+            // A malformed marker is reported, never replaced unprompted;
+            // the error names the remedy.
+            std::fs::write(&marker, &malformed).unwrap();
+            let output = init_output(&host, OriginInit::Create, peer.path());
+            assert!(!output.status.success(), "{malformed:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("--init --repair"),
+                "{output:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), malformed);
 
-        // A malformed marker locks a peer out; init regenerates unprompted.
-        std::fs::write(&marker, "not a uuid\n").unwrap();
-        let repaired = run_init(&host, false, peer.path());
-        assert!(crate::federation::valid_origin(&repaired));
-        assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), repaired);
+            // Repair replaces it with a fresh identity, then keeps that one.
+            let fresh = run_init(&host, OriginInit::Repair, peer.path());
+            assert!(crate::federation::valid_origin(&fresh));
+            assert_ne!(fresh, repaired);
+            assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), fresh);
+            assert_eq!(run_init(&host, OriginInit::Repair, peer.path()), fresh);
+            assert!(leftovers(marker.parent().unwrap()).is_empty());
+            repaired = fresh;
+        }
 
-        // Force deliberately rekeys; the new identity lands in the marker.
-        let forced = run_init(&host, true, peer.path());
+        // Force deliberately rekeys a valid identity and a malformed marker
+        // alike; the new identity lands in the marker.
+        let forced = run_init(&host, OriginInit::Force, peer.path());
         assert!(crate::federation::valid_origin(&forced));
         assert_ne!(forced, repaired);
         assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), forced);
+        std::fs::write(&marker, "not a uuid\n").unwrap();
+        let reforced = run_init(&host, OriginInit::Force, peer.path());
+        assert!(crate::federation::valid_origin(&reforced));
+        assert_ne!(reforced, forced);
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), reforced);
         // And force is not sticky: the rekeyed identity is kept from now on.
-        assert_eq!(run_init(&host, false, peer.path()), forced);
+        assert_eq!(run_init(&host, OriginInit::Create, peer.path()), reforced);
     }
 
     #[test]
@@ -931,7 +1094,7 @@ fi
         let login = tempfile::tempdir().unwrap();
         let configured = login.path().join("another namespace with ' spaces");
         let host = ssh_host("namespace", Some(configured.clone()));
-        let origin = run_init(&host, false, login.path());
+        let origin = run_init(&host, OriginInit::Create, login.path());
         assert!(crate::federation::valid_origin(&origin));
         assert_eq!(
             std::fs::read_to_string(configured.join(".local/state/llm-sessions/origin-id"))

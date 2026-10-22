@@ -217,13 +217,14 @@ re-pin later. Keep the origin-id file across
 upgrades; give cloned machines a new one. A peer whose own `llm-sessions`
 predates identity never created its marker: `llm-sessions hosts refresh --init
 <name>` creates it on the peer over ssh — no upgrade needed — then enrolls it
-(`--force` also replaces a valid one, rekeying the peer). HTTP peers manage
+(`--force` replaces any existing marker, rekeying the peer). HTTP peers manage
 their own marker.
 Initialization publishes complete markers atomically and preserves a concurrent
-initializer's valid identity; `--init` runs take turns under `origin-id.lock`
-beside the marker, which a killed run can leave behind (the error names it).
-Surrounding whitespace is accepted; extra non-whitespace content makes a
-marker malformed and is repaired by `--init`.
+initializer's valid identity. Surrounding whitespace is accepted; extra
+non-whitespace content makes a marker malformed, which `--init` reports and
+leaves alone. `--init --repair` replaces only a malformed marker: it never
+overwrites a valid identity, even one a concurrent initializer publishes
+mid-run, and takes no lock, so a killed run leaves nothing behind.
 
 Use `show <id> --origin <uuid> --source <agent>` if IDs collide.
 

@@ -216,7 +216,11 @@ pub(super) fn remove(home: &Path, name: &str) -> Result<()> {
 /// `llm-sessions` predates origin identity — and pin what resulted.
 /// `name: None` refreshes every configured host, saving each success and
 /// failing at the end if any host failed.
-pub(super) fn refresh(home: &Path, name: Option<&str>, init: bool, force: bool) -> Result<()> {
+pub(super) fn refresh(
+    home: &Path,
+    name: Option<&str>,
+    init: Option<remote::OriginInit>,
+) -> Result<()> {
     let (mut config, failure) = remote::Config::load(home);
     if let Some(failure) = failure {
         return Err(Error::BadArgument {
@@ -240,8 +244,8 @@ pub(super) fn refresh(home: &Path, name: Option<&str>, init: bool, force: bool) 
         .filter(|host| name.is_none_or(|name| host.name == name))
     {
         let peer = remote::Host::new(entry.clone());
-        let observed = if init {
-            peer.init_origin(force)
+        let observed = if let Some(init) = init {
+            peer.init_origin(init)
         } else {
             peer.observed_origin().map(str::to_owned)
         };

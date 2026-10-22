@@ -193,11 +193,18 @@ pub enum HostsCommand {
         #[arg(long)]
         all: bool,
         /// First create the peer's origin-id marker if it does not exist —
-        /// on the peer, over ssh, no llm-sessions needed there. A malformed
-        /// marker is regenerated.
+        /// on the peer, over ssh, no llm-sessions needed there. A valid
+        /// marker is kept; a malformed one is reported and left alone
+        /// (--repair replaces it).
         #[arg(long)]
         init: bool,
-        /// With --init, replace a valid existing marker too, rekeying the peer.
+        /// With --init, replace a malformed marker with a fresh identity.
+        /// A valid marker is never replaced, not even one a concurrent
+        /// initializer publishes while this runs.
+        #[arg(long, requires = "init", conflicts_with = "force")]
+        repair: bool,
+        /// With --init, replace an existing marker too, valid or malformed,
+        /// rekeying the peer.
         #[arg(long, requires = "init")]
         force: bool,
     },

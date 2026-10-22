@@ -830,9 +830,18 @@ fn a_peer_without_a_marker_is_recovered_by_refresh_init_without_upgrading_it() {
         &["--read-only", "hosts", "refresh", "--init", "worker"],
     );
     assert!(!denied.status.success());
-    // --force alone must never degrade into a plain refresh.
-    let unforced = graph.command("L", &["hosts", "refresh", "--force", "worker"]);
-    assert!(!unforced.status.success());
+    // --force or --repair alone must never degrade into a plain refresh.
+    for flag in ["--force", "--repair"] {
+        let alone = graph.command("L", &["hosts", "refresh", flag, "worker"]);
+        assert!(!alone.status.success(), "{flag}");
+    }
+    let both = graph.command(
+        "L",
+        &[
+            "hosts", "refresh", "--init", "--repair", "--force", "worker",
+        ],
+    );
+    assert!(!both.status.success());
     assert_eq!(fs::read(&config_path).unwrap(), before);
     assert!(!marker.exists());
 
@@ -858,10 +867,16 @@ fn a_peer_without_a_marker_is_recovered_by_refresh_init_without_upgrading_it() {
         [("remote-session", Some(origin.as_str()))]
     );
 
-    // Reruns keep the generated identity; only --force rekeys it.
-    let kept = graph.command("L", &["hosts", "refresh", "--init", "worker"]);
-    assert!(kept.status.success());
-    assert_eq!(fs::read_to_string(&marker).unwrap().trim(), origin);
+    // Reruns keep the generated identity, --repair included; only --force
+    // rekeys it.
+    for rerun in [
+        &["hosts", "refresh", "--init", "worker"][..],
+        &["hosts", "refresh", "--init", "--repair", "worker"],
+    ] {
+        let kept = graph.command("L", rerun);
+        assert!(kept.status.success(), "{rerun:?}");
+        assert_eq!(fs::read_to_string(&marker).unwrap().trim(), origin);
+    }
     let forced = graph.command("L", &["hosts", "refresh", "--init", "--force", "worker"]);
     assert!(forced.status.success());
     let rekeyed = fs::read_to_string(&marker).unwrap().trim().to_owned();
@@ -876,4 +891,23 @@ fn a_peer_without_a_marker_is_recovered_by_refresh_init_without_upgrading_it() {
             .collect::<Vec<_>>(),
         [("remote-session", Some(rekeyed.as_str()))]
     );
+
+    // A malformed marker is refused by --init, naming --repair, which then
+    // replaces it and pins the fresh identity.
+    fs::write(&marker, "not a uuid\n").unwrap();
+    let refused = graph.command("L", &["hosts", "refresh", "--init", "worker"]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--init --repair"), "{stderr}");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "not a uuid\n");
+    let repaired = graph.command("L", &["hosts", "refresh", "--init", "--repair", "worker"]);
+    assert!(
+        repaired.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repaired.stderr)
+    );
+    let fresh = fs::read_to_string(&marker).unwrap().trim().to_owned();
+    assert!(fresh.len() == 36 && fresh != rekeyed);
+    let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(config["hosts"][0]["origin_id"], fresh);
 }

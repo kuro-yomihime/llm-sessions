@@ -16,6 +16,7 @@ use clap::Parser;
 use llm_sessions::catalog::loader::{Cached, Loader, Remote};
 use llm_sessions::error::Error;
 use llm_sessions::runtime::live::Fleet;
+use llm_sessions::source::remote::OriginInit;
 use llm_sessions::{Result, Scan, home};
 use time::OffsetDateTime;
 
@@ -72,8 +73,18 @@ pub fn run() -> Result<()> {
                 name,
                 all: _,
                 init,
+                repair,
                 force,
-            }) => hosts::refresh(&home, name.as_deref(), init, force),
+            }) => {
+                let init = init.then_some(if force {
+                    OriginInit::Force
+                } else if repair {
+                    OriginInit::Repair
+                } else {
+                    OriginInit::Create
+                });
+                hosts::refresh(&home, name.as_deref(), init)
+            }
         },
         Some(Command::Index(args)) if cli.read_only && !args.stats => {
             Err(Error::ReadOnly { what: "indexing" })

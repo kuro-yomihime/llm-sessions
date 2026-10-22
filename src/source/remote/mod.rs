@@ -216,6 +216,19 @@ pub enum Mode {
     Shell,
 }
 
+/// How [`Host::init_origin`] treats a peer's existing origin-id marker. A
+/// missing marker is always generated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OriginInit {
+    /// Keep a valid marker; report a malformed one and leave it alone.
+    Create,
+    /// Keep a valid marker, even one a concurrent initializer publishes
+    /// mid-run; replace only a malformed one.
+    Repair,
+    /// Replace any existing marker, valid or malformed, rekeying the peer.
+    Force,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Config {
     pub hosts: Vec<HostConfig>,
@@ -728,17 +741,17 @@ impl Host {
 
     /// Give the peer an origin-id marker over its configured connection and
     /// return the identity that resulted, for peers whose own binary
-    /// predates origin identity. A valid existing marker is kept — identity
-    /// is stable — unless `force` replaces it; a missing or malformed one is
-    /// always (re)generated. An HTTP peer manages its own marker: the
-    /// server is read-only by construction and cannot be told to write.
-    pub fn init_origin(&self, force: bool) -> Result<String> {
+    /// predates origin identity. A missing marker is generated; what happens
+    /// to an existing one is `init`'s to say. An HTTP peer manages its own
+    /// marker: the server is read-only by construction and cannot be told
+    /// to write.
+    pub fn init_origin(&self, init: OriginInit) -> Result<String> {
         if self.is_http() {
             return Err(self.fail(
                 "an HTTP peer generates its own origin identity; run `llm-sessions origin --init` on it",
             ));
         }
-        self.ssh_init_origin(force)
+        self.ssh_init_origin(init)
     }
 
     pub fn new(config: HostConfig) -> Self {
@@ -2274,7 +2287,7 @@ mod tests {
             ),
             ..transport::Scripted::default()
         });
-        assert_eq!(host.init_origin(false).unwrap(), B);
+        assert_eq!(host.init_origin(OriginInit::Create).unwrap(), B);
         let scripts = host
             .scripted
             .as_ref()
@@ -2284,24 +2297,28 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(scripts.len(), 1, "one round trip, no probe first");
         assert!(scripts[0].contains("origin-id"));
-        assert!(scripts[0].contains("force=no"));
+        assert!(scripts[0].contains("mode=create"));
 
-        let mut forced = Host::from_route_hop(&hop(B, "worker"), Path::new("/local"));
-        forced.scripted = Some(transport::Scripted {
-            replies: std::sync::Mutex::new([Ok(format!("origin:{B}\n"))].into_iter().collect()),
-            ..transport::Scripted::default()
-        });
-        assert_eq!(forced.init_origin(true).unwrap(), B);
-        assert!(
-            forced
-                .scripted
-                .as_ref()
-                .unwrap()
-                .scripts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
-                .contains("force=yes")
-        );
+        for (init, bound) in [
+            (OriginInit::Repair, "mode=repair"),
+            (OriginInit::Force, "mode=force"),
+        ] {
+            let mut host = Host::from_route_hop(&hop(B, "worker"), Path::new("/local"));
+            host.scripted = Some(transport::Scripted {
+                replies: std::sync::Mutex::new([Ok(format!("origin:{B}\n"))].into_iter().collect()),
+                ..transport::Scripted::default()
+            });
+            assert_eq!(host.init_origin(init).unwrap(), B);
+            assert!(
+                host.scripted
+                    .as_ref()
+                    .unwrap()
+                    .scripts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+                    .contains(bound)
+            );
+        }
     }
 
     #[test]
@@ -2310,7 +2327,10 @@ mod tests {
             &http_hop(A, "gateway", "https://gateway.example"),
             Path::new("/local"),
         );
-        let error = host.init_origin(false).unwrap_err().to_string();
+        let error = host
+            .init_origin(OriginInit::Create)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("HTTP peer"), "{error}");
         assert!(error.contains("origin --init"), "{error}");
     }
