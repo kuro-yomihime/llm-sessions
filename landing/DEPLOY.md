@@ -3,6 +3,11 @@
 `landing/site/` is the whole site: plain HTML, CSS, fonts, and images. No
 build step. Any static host can serve it as the web root.
 
+Release copy currently targets v0.5.0, matching `Cargo.toml`. Keep the
+visible release and JSON-LD `softwareVersion` in `site/index.html` aligned
+when updating it. Historical demo media is labeled separately below and
+in the page's demo caption; it does not claim to show the current release.
+
 ## Domain: pending
 
 The candidate is `llm-sessions.wykw.it` (the existing Cloudflare account,

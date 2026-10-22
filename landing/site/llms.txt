@@ -2,14 +2,14 @@
 
 > llm-sessions is a workspace-first terminal UI (TUI) and CLI for browsing the local session histories of LLM coding agents: 11 coding agents, one view. It reads the private stores of Claude Code, Codex, OpenCode, OMP, Gemini CLI, Cursor CLI, Copilot CLI, Kilo, Goose, Hermes, and OpenClaw, merges every session into one list rolled up per project, and shows which sessions are live by reading /proc. Rust, MIT license, Linux only.
 
-It answers one question: what happened in this project? Browse workspaces → sessions → transcripts with every agent merged into one list; search across everything, resume any session, follow a live one, or send it a message. It is read-only toward the agents' stores: the only writes are its own archive overlay and a disposable full-text index, and credential files are never opened. Browsing needs no index (a full scan takes about 80 ms; the TUI rescans every 2 s).
+It answers one question: what happened in this project? Browse workspaces → sessions → transcripts with supported agents merged into one list; search across everything, resume supported sessions, follow a live one, or send a message where the agent supports it. Browsing leaves the agents' stores unchanged. llm-sessions keeps its own local state, including an archive overlay and a disposable full-text index; sending a message explicitly delegates to the agent. Credential files are never opened. Browsing needs no index, and scan time depends on the amount of history.
 
 **Install**
 
 - From crates.io (requires Rust 1.96+): `cargo install llm-sessions`
 - Arch Linux (AUR): `paru -S llm-sessions` or `yay -S llm-sessions`
 - From source: `git clone https://gitlab.com/wykwit/llm-sessions && cargo install --path llm-sessions`
-- Run `llm-sessions` with no arguments for the interactive explorer. Cargo features `serve` and `http` are on by default; `--no-default-features` builds an SSH-only CLI/TUI.
+- Run `llm-sessions` with no arguments for the interactive explorer. Cargo features `serve`, `http`, and `dashboard` are on by default; `--no-default-features` builds an SSH-only CLI/TUI.
 
 **Key features**
 
@@ -18,7 +18,7 @@ It answers one question: what happened in this project? Browse workspaces → se
 - Liveness via /proc: `●` = a process holds the session file open (exact), `○` = matching agent with cwd inside the workspace (inferred), `·` = written recently. Follow a live session (`f`) or jump tmux focus to it (`J`).
 - Full-text search: optional SQLite FTS5 index built with `llm-sessions index`, used by `body:` queries and `llm-sessions search <words>`.
 - Usage reports: tokens and cost by workspace, model, agent, or day (`llm-sessions usage --by workspace --since 7d`).
-- Resume and insert: `r` quits printing the agent's resume command; `i` sends one message to a session through the agent's own headless CLI.
+- Resume and insert: `r` quits printing a supported agent's resume command; `i` sends one message through its headless CLI. OpenCode uses its live local server when available.
 - SSH hosts merge: `$XDG_CONFIG_HOME/llm-sessions/hosts.json` (or `llm-sessions hosts add`) merges remote machines' sessions beside local ones.
 - API server: `llm-sessions serve --token <t>` exposes a read-only HTTP + WebSocket API (`/v1/sessions`, `/v1/sessions/<id>/transcript`, `/v1/stream`, `/v1/healthz`).
 - Federation: peers running llm-sessions expose their own hosts (up to 8 hops); `serve --federate` republishes remote sessions. Sessions are merged by (origin UUID, source, id).
