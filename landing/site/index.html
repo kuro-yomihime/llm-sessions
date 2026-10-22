@@ -40,7 +40,7 @@
   "url": "https://llm-sessions.wykw.it/",
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "Linux",
-  "softwareVersion": "0.3.0",
+  "softwareVersion": "0.5.0",
   "license": "https://opensource.org/licenses/MIT",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
   "downloadUrl": "https://crates.io/crates/llm-sessions",
@@ -80,18 +80,18 @@
   <div class="hero-text">
     <h1 id="hero-title">11 coding agents, <span class="nowrap">one view.</span></h1>
     <div class="hero-side">
-      <p class="lead">Claude Code, Codex, OpenCode, OMP, Gemini CLI, Cursor CLI, and five more agents, merged into one list, rolled up per project, live via <code>/proc</code>. Search across everything, resume any session, follow one live, send it a message.</p>
+      <p class="lead">Claude Code, Codex, OpenCode, OMP, Gemini CLI, Cursor CLI, and five more agents, merged into one list, rolled up per project, live via <code>/proc</code>. Search across everything, resume supported sessions, follow a live one, or send a message where the agent supports it.</p>
       <div class="cmd" data-cmd>
         <pre><code><span class="prompt" aria-hidden="true">$ </span>cargo install llm-sessions</code></pre>
         <button class="copy" type="button" data-copy="cargo install llm-sessions" hidden>copy</button>
       </div>
-      <p class="facts">Rust · MIT · Linux · v0.3.0 · also on the <a href="https://aur.archlinux.org/packages/llm-sessions">AUR</a></p>
+      <p class="facts">Rust · MIT · Linux · v0.5.0 · also on the <a href="https://aur.archlinux.org/packages/llm-sessions">AUR</a></p>
     </div>
   </div>
 
   <figure class="term demo">
     <img src="/assets/demo.gif" width="1398" height="888" alt="Demo of the llm-sessions terminal UI: workspaces with live sessions, following a subagent link into its transcript, full-text search for “pricing”, the fullscreen reader, a live:yes filter, and the timeline view" fetchpriority="high">
-    <figcaption>11 coding agents, one explorer. Workspaces roll up; liveness is read from <code>/proc</code>.</figcaption>
+    <figcaption>Demo recorded with v0.3.0 on fictional session data. Workspaces roll up; liveness is read from <code>/proc</code>.</figcaption>
   </figure>
 </section>
 
@@ -99,9 +99,9 @@
   <h2 class="pane-title" id="why-title">what happened in <em>this</em> project?</h2>
   <div class="split">
     <div class="prose">
-      <p>Every coding agent keeps its history in its own private store. llm-sessions reads all of them and answers one question per workspace, without hopping between four tools.</p>
-      <p>It is read-only toward the agents: the only writes are its own archive overlay and a disposable search index. Credential files are never opened. Browsing needs no index: a full scan takes about 80&nbsp;ms, so the TUI rescans every 2&nbsp;seconds.</p>
-      <p>Workspaces roll up to their repository, and worktrees map to the main one. Unknown records survive as folded raw JSON, so a session always opens.</p>
+      <p>Each supported coding agent keeps its history in its own private store. llm-sessions reads those stores and answers one question per workspace, without hopping between tools.</p>
+      <p>Browsing leaves the agents' stores unchanged. llm-sessions keeps its own local state, including an archive overlay and a disposable search index; sending a message explicitly delegates to the agent. Credential files are never opened. Browsing needs no index, and scan time depends on the amount of history.</p>
+      <p>Workspaces roll up to their repository, and worktrees map to the main one. Unknown records remain available as folded raw JSON rather than being silently dropped.</p>
     </div>
     <pre class="output" aria-label="Example output of llm-sessions workspaces"><code><span class="prompt">$ </span>llm-sessions workspaces
  <span class="n">102</span>  ~/code/web-store          <span class="a">claude omp opencode</span>
@@ -119,7 +119,7 @@
         <pre><code><span class="prompt" aria-hidden="true">$ </span>cargo install llm-sessions</code></pre>
         <button class="copy" type="button" data-copy="cargo install llm-sessions" hidden>copy</button>
       </div>
-      <p>Requires Rust 1.96+. Features <code>serve</code> and <code>http</code> are on by default; <code>--no-default-features</code> builds an SSH-only CLI/TUI.</p>
+      <p>Requires Rust 1.96+. Features <code>serve</code>, <code>http</code>, and <code>dashboard</code> are on by default; <code>--no-default-features</code> builds an SSH-only CLI/TUI.</p>
     </div>
     <div class="install-item">
       <h3>Arch Linux (AUR)</h3>
@@ -176,7 +176,7 @@
         </tr>
         <tr>
           <th scope="row">Resume &amp; insert</th>
-          <td>Quit printing the agent's resume command, or send one message to a session through the agent's own headless CLI, run in the session's directory.</td>
+          <td>Quit printing a supported agent's resume command, or send one message through its headless CLI. OpenCode uses its live local server when available.</td>
           <td><kbd>r</kbd> resume · <kbd>i</kbd> insert</td>
         </tr>
         <tr>
