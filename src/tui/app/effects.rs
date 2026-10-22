@@ -2,11 +2,9 @@
 //! moving tmux focus, dispatching inserts through the bound harness, and reading
 //! transcript bodies through their source or host.
 
-use std::time::Duration;
-
 use crate::model::{ArchiveOutcome, SessionKey, SessionSummary};
 use crate::output::reader::plural;
-use crate::runtime::{tmux, writer};
+use crate::runtime::{insert, tmux, writer};
 use crate::tui::app::{App, Prompt, fingerprint};
 
 impl App {
@@ -117,11 +115,6 @@ impl App {
     }
 }
 
-/// Overall deadline for a harness's probes and one inserted turn.
-/// Generous: synchronous agent turns can legitimately take many minutes;
-/// gateway admission may report delivery before the model finishes.
-const INSERT_DEADLINE: Duration = Duration::from_mins(30);
-
 impl App {
     pub(super) fn start_insert(&mut self) {
         let Some(session) = self.selected_session() else {
@@ -152,7 +145,7 @@ impl App {
         };
         let delivery = match self.insert_harness(session).and_then(|harness| {
             harness
-                .write_message(message, INSERT_DEADLINE)
+                .write_message(message, insert::DEADLINE)
                 .map_err(|error| error.to_string())
         }) {
             Ok(delivery) => delivery,

@@ -6,7 +6,7 @@ pub mod hermes;
 #[cfg(feature = "http")]
 pub mod openclaw;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -203,16 +203,10 @@ impl CommandInstance<'_> {
 
     fn write(&self, message: &str, timeout: Duration) -> Result<Delivery> {
         let command = self.command(message)?;
-        let cwd: Option<PathBuf> = self
+        let cwd = self
             .session
             .is_local()
-            .then(|| {
-                [&self.session.recorded_cwd, &self.session.workspace]
-                    .into_iter()
-                    .flatten()
-                    .find(|dir| dir.is_dir())
-                    .cloned()
-            })
+            .then(|| insert::working_dir(self.session))
             .flatten();
         let label = if self.session.is_local() {
             format!("{} {}", self.session.source, self.session.id)

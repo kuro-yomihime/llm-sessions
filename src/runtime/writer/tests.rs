@@ -4,6 +4,7 @@ use crate::model::{Locator, Transcript};
 use std::io::{Read, Write};
 #[cfg(feature = "http")]
 use std::net::TcpListener;
+use std::path::PathBuf;
 #[cfg(feature = "http")]
 use std::sync::mpsc;
 use std::time::Instant;

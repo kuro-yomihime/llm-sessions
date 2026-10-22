@@ -7,10 +7,7 @@
 //! one exception: a child still running at its deadline is killed, so a hung
 //! CLI cannot leave a delivery pending forever.
 
-use crate::model::{Liveness, Locator, SessionSummary, SourceId};
-use crate::runtime::live::Fleet;
-use crate::runtime::tmux::Pane;
-use crate::source::Source;
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -18,6 +15,138 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
+
+use crate::model::{Liveness, Locator, SessionSummary, SourceId};
+use crate::runtime::live::Fleet;
+use crate::runtime::tmux::Pane;
+use crate::source::Source;
+
+/// Overall deadline for a harness's probes and one inserted turn; an agent
+/// CLI still running then is killed. Generous: a turn that runs tools can
+/// legitimately take many minutes, the pid is reported for anyone who wants
+/// it gone sooner, and gateway admission may report delivery before the
+/// model finishes.
+pub const DEADLINE: Duration = Duration::from_mins(30);
+
+/// Why no command may deliver a message to a session from this process.
+/// Frontends print it as is, or add their own hint for what to do next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The row belongs to another machine.
+    Remote,
+    /// A subagent takes its messages from its parent.
+    Subagent,
+    /// The agent has no headless command to resume a session with.
+    Unsupported(SourceId),
+    /// A process held (or may have held) the session, but has exited since
+    /// the scan: the row is stale.
+    Gone { pid: u32, held: &'static str },
+    /// A process holds (or may hold) the session and no command can hand it
+    /// a message. `pane` is whether that process sits in a tmux pane.
+    Unreachable {
+        pid: u32,
+        held: &'static str,
+        pane: bool,
+    },
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Remote => f.write_str("insert mode sends to local sessions only"),
+            Self::Subagent => {
+                f.write_str("a subagent takes messages from its parent, not from here")
+            }
+            Self::Unsupported(source) => write!(f, "insert mode does not support {source} yet"),
+            Self::Gone { pid, held } => write!(f, "session {held} in pid {pid}, which is gone"),
+            Self::Unreachable { pid, held, .. } => write!(
+                f,
+                "session {held} in pid {pid}, which cannot take a message from here"
+            ),
+        }
+    }
+}
+
+/// The command that delivers `message` to a local `session`, or why none may.
+///
+/// One writer per conversation: with any process attached — exact or
+/// inferred, since an inferred owner may well hold it in memory — the
+/// message must go through that process or not at all. Resuming is for
+/// sessions nothing is running. `fleet` is consulted for the attached
+/// process; a pid it no longer knows is a stale row, not a free session.
+/// An attached process with no programmatic route can still be typed to
+/// when it is OMP in a tmux pane, but only on the exact (open-fd) join: an
+/// inferred owner could be a different conversation entirely.
+pub fn route(
+    session: &SessionSummary,
+    source: Option<&dyn Source>,
+    fleet: &Fleet,
+    message: &str,
+) -> Result<Vec<String>, Refusal> {
+    if !session.is_local() {
+        return Err(Refusal::Remote);
+    }
+    if session.subagent {
+        return Err(Refusal::Subagent);
+    }
+    let Some(pid) = session.liveness.pid() else {
+        return source
+            .and_then(|source| source.insert_command(&session.id, message))
+            .ok_or(Refusal::Unsupported(session.source));
+    };
+    let held = if matches!(session.liveness, Liveness::Live { .. }) {
+        "is open"
+    } else {
+        "may be open"
+    };
+    let Some(process) = fleet.get(pid) else {
+        return Err(Refusal::Gone { pid, held });
+    };
+    if let Some(command) =
+        source.and_then(|source| source.live_insert_command(&session.id, message, &process.servers))
+    {
+        return Ok(command);
+    }
+    if let (Liveness::Live { .. }, Some(pane)) = (session.liveness, process.pane.as_ref())
+        && let Some(command) = pane_command(pane, process.agent, process.pid, session, message)
+    {
+        return Ok(command);
+    }
+    Err(Refusal::Unreachable {
+        pid,
+        held,
+        pane: process.pane.is_some(),
+    })
+}
+
+/// [`route`] for the TUI, with the key that helps next.
+pub fn local_command(
+    session: &SessionSummary,
+    sources: &[Box<dyn Source>],
+    fleet: &Fleet,
+    message: &str,
+) -> Result<Vec<String>, String> {
+    let source = crate::source::find(sources, session.source);
+    route(session, source, fleet, message).map_err(|refusal| {
+        let hint = match refusal {
+            Refusal::Gone { .. } => "; Ctrl-R rescans",
+            Refusal::Unreachable { pane: true, .. } => "; J jumps to its pane",
+            _ => "",
+        };
+        format!("{refusal}{hint}")
+    })
+}
+
+/// Where the agent CLI runs: the agent resolves some sessions relative to
+/// the project it was started in, so it runs where the session did, when
+/// that still exists.
+pub fn working_dir(session: &SessionSummary) -> Option<PathBuf> {
+    [&session.recorded_cwd, &session.workspace]
+        .into_iter()
+        .flatten()
+        .find(|dir| dir.is_dir())
+        .cloned()
+}
 
 /// How often the waiting thread checks on the child.
 const POLL: Duration = Duration::from_millis(50);
@@ -168,67 +297,6 @@ fn scratch_file() -> std::io::Result<File> {
     Ok(file)
 }
 
-/// The command that delivers `message` to a local `session`, or why none may.
-///
-/// One writer per conversation: with any process attached — exact or
-/// inferred, since an inferred owner may well hold it in memory — the
-/// message must go through that process or not at all. Resuming is for
-/// sessions nothing is running. The two headless routes are unchanged;
-/// what this adds over the old TUI logic is delivery to a running OMP
-/// through its tmux pane, and only on an exact (open-fd) join — an
-/// inferred owner could be a different conversation entirely, so it is
-/// refused.
-pub fn local_command(
-    session: &SessionSummary,
-    sources: &[Box<dyn Source>],
-    fleet: &Fleet,
-    message: &str,
-) -> Result<Vec<String>, String> {
-    if !session.is_local() {
-        return Err("insert mode sends to local sessions only".into());
-    }
-    if session.subagent {
-        return Err("a subagent takes messages from its parent, not from here".into());
-    }
-    let source = crate::source::find(sources, session.source);
-    let Some(pid) = session.liveness.pid() else {
-        return source
-            .and_then(|source| source.insert_command(&session.id, message))
-            .ok_or_else(|| format!("insert mode does not support {} yet", session.source));
-    };
-    let held = if matches!(session.liveness, Liveness::Live { .. }) {
-        "is open"
-    } else {
-        "may be open"
-    };
-    let Some(process) = fleet.get(pid) else {
-        return Err(format!(
-            "session {held} in pid {pid}, which is gone; Ctrl-R rescans"
-        ));
-    };
-    if let Some(command) =
-        source.and_then(|source| source.live_insert_command(&session.id, message, &process.servers))
-    {
-        return Ok(command);
-    }
-    // What remains is an agent with no programmatic route. OMP in a tmux
-    // pane can be typed to, but only on the exact join: `Live` means this
-    // process holds this session's file open, `Probably` is a guess.
-    if let (Liveness::Live { .. }, Some(pane)) = (session.liveness, process.pane.as_ref())
-        && let Some(command) = pane_command(pane, process.agent, process.pid, session, message)
-    {
-        return Ok(command);
-    }
-    let jump = if process.pane.is_some() {
-        "; J jumps to its pane"
-    } else {
-        ""
-    };
-    Err(format!(
-        "session {held} in pid {pid}, which cannot take a message from here{jump}"
-    ))
-}
-
 /// Delivery to a running agent's tmux pane, or `None` to fall through to
 /// the caller's generic refusal.
 ///
@@ -371,7 +439,125 @@ printf '%s' "$message" | tmux load-buffer -b "$buffer" - \
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Transcript;
+    use crate::runtime::procfs::Proc;
     use std::os::unix::fs::PermissionsExt;
+
+    /// Resumes idle sessions; reaches a live one only through a server.
+    struct Agent;
+
+    impl Source for Agent {
+        fn id(&self) -> SourceId {
+            SourceId::OpenCode
+        }
+        fn roots(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn list(&self) -> crate::error::Result<Vec<SessionSummary>> {
+            Ok(Vec::new())
+        }
+        fn open(&self, _: &Locator) -> crate::error::Result<Transcript> {
+            unreachable!()
+        }
+        fn insert_command(&self, id: &str, message: &str) -> Option<Vec<String>> {
+            Some(vec!["resume".into(), id.into(), message.into()])
+        }
+        fn live_insert_command(
+            &self,
+            id: &str,
+            message: &str,
+            servers: &[u16],
+        ) -> Option<Vec<String>> {
+            let [port] = servers else { return None };
+            Some(vec![format!("via {port}"), id.into(), message.into()])
+        }
+    }
+
+    fn session(id: &str) -> SessionSummary {
+        SessionSummary::new(
+            id.into(),
+            SourceId::OpenCode,
+            time::OffsetDateTime::now_utc(),
+            Locator::File {
+                path: PathBuf::from(format!("/store/{id}.jsonl")),
+            },
+        )
+    }
+
+    /// A fleet of one `opencode` client, pid 70, with no server to reach.
+    fn fleet_with_client(dir: &std::path::Path) -> Fleet {
+        let pid_dir = dir.join("70");
+        std::fs::create_dir_all(pid_dir.join("fd")).unwrap();
+        std::fs::write(pid_dir.join("cmdline"), b"/usr/bin/opencode\0").unwrap();
+        std::fs::write(
+            pid_dir.join("stat"),
+            "(opencode) S 1 0 0 0 0 0 0 0 7 5 0 0\n",
+        )
+        .unwrap();
+        let mut fleet = Fleet::default();
+        fleet.refresh_from(&Proc::at(dir));
+        assert!(fleet.get(70).is_some());
+        fleet
+    }
+
+    #[test]
+    fn an_idle_session_is_resumed_and_attached_ones_go_through_their_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let fleet = fleet_with_client(dir.path());
+        let idle = session("s1");
+        assert_eq!(
+            route(&idle, Some(&Agent), &fleet, "hi"),
+            Ok(vec!["resume".into(), "s1".into(), "hi".into()])
+        );
+
+        let mut held = session("s2");
+        held.liveness = Liveness::Probably { pid: 70 };
+        assert_eq!(
+            route(&held, Some(&Agent), &fleet, "hi"),
+            Err(Refusal::Unreachable {
+                pid: 70,
+                held: "may be open",
+                pane: false
+            })
+        );
+        let mut stale = session("s3");
+        stale.liveness = Liveness::Live { pid: 71 };
+        let refusal = route(&stale, Some(&Agent), &fleet, "hi").unwrap_err();
+        assert_eq!(
+            refusal,
+            Refusal::Gone {
+                pid: 71,
+                held: "is open"
+            }
+        );
+        assert_eq!(
+            refusal.to_string(),
+            "session is open in pid 71, which is gone"
+        );
+    }
+
+    #[test]
+    fn remote_rows_subagents_and_unsupported_agents_are_refused() {
+        let fleet = Fleet::default();
+        let mut remote = session("r1");
+        remote.origin_label = Some("nx-1".into());
+        assert_eq!(
+            route(&remote, Some(&Agent), &fleet, "hi"),
+            Err(Refusal::Remote)
+        );
+        let mut child = session("c1");
+        child.subagent = true;
+        assert_eq!(
+            route(&child, Some(&Agent), &fleet, "hi"),
+            Err(Refusal::Subagent)
+        );
+        let refusal = route(&session("u1"), None, &fleet, "hi").unwrap_err();
+        assert_eq!(refusal, Refusal::Unsupported(SourceId::OpenCode));
+        assert_eq!(
+            refusal.to_string(),
+            "insert mode does not support opencode yet"
+        );
+    }
 
     const GENEROUS: Duration = Duration::from_secs(10);
 
