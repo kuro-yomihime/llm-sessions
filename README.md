@@ -131,6 +131,8 @@ on every write (30 min overall timeout). One writer per conversation:
   Without an API binding, the existing idle-only CLI path remains; attached
   native sessions are refused (use `J`).
 - **OpenCode**: sends via the live client's loopback server, else `opencode run --session <id>`.
+- **OpenClaw**: `openclaw agent --session-id <id>`; the running Gateway owns
+  every session, so idle and live sessions both take messages through it.
 
 SSH sessions work too, including SSH-only multi-hop routes. No remote
 `llm-sessions` binary is required for sending. Discovery retains the exact OMP

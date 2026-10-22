@@ -361,6 +361,28 @@ impl Source for OpenClaw {
         None
     }
 
+    /// `agent --session-id <id> --message=<msg>`: one turn through the
+    /// running Gateway, which owns every session and appends the turn to
+    /// the one `--session-id` names (checked against `openclaw` 2026.10.5,
+    /// `src/cli/program/register.agent-turn.ts`; the Gateway resolves the
+    /// id, the CLI never reads the store). The `--message=` spelling keeps
+    /// commander from reading a message that starts with `-` as a flag.
+    fn insert_command(&self, id: &str, message: &str) -> Option<Vec<String>> {
+        Some(gateway_turn(id, message))
+    }
+
+    /// The same command: a running `OpenClaw` is the Gateway, and the
+    /// Gateway is the one writer of every session, so handing it the turn
+    /// is the only route whether or not a process holds the store open.
+    fn live_insert_command(
+        &self,
+        id: &str,
+        message: &str,
+        _servers: &[u16],
+    ) -> Option<Vec<String>> {
+        Some(gateway_turn(id, message))
+    }
+
     /// JSONL only: the shell transport takes one database path, and
     /// `OpenClaw` keeps one per agent.
     fn remote_layout(&self) -> RemoteLayout {
@@ -372,6 +394,17 @@ impl Source for OpenClaw {
             sql: None,
         }
     }
+}
+
+/// The argv of one Gateway-backed agent turn in session `id`.
+fn gateway_turn(id: &str, message: &str) -> Vec<String> {
+    vec![
+        "openclaw".into(),
+        "agent".into(),
+        "--session-id".into(),
+        id.into(),
+        format!("--message={message}"),
+    ]
 }
 
 /// Session-state events (`model-snapshot` bookkeeping, tree cursor, …) that
@@ -594,6 +627,29 @@ mod tests {
 
     fn write(path: &Path, body: &str) {
         std::fs::write(path, body).unwrap();
+    }
+
+    /// Both routes hand the turn to the Gateway, and a message that looks
+    /// like a flag stays a message.
+    #[test]
+    fn a_message_goes_through_the_gateway_as_one_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = store(dir.path());
+        let idle = source.insert_command("abc", "--help me").unwrap();
+        assert_eq!(
+            idle,
+            [
+                "openclaw",
+                "agent",
+                "--session-id",
+                "abc",
+                "--message=--help me"
+            ]
+        );
+        assert_eq!(
+            source.live_insert_command("abc", "--help me", &[]),
+            Some(idle)
+        );
     }
 
     #[test]
