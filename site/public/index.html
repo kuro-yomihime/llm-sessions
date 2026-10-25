@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llm-sessions — every coding-agent session, findable again</title>
+<meta name="description" content="llm-sessions reads the local history of Claude Code, Codex, OpenCode and eight other coding agents, and shows what happened in each project in one terminal UI. Search, resume, and follow live sessions. Free and MIT-licensed.">
+<link rel="canonical" href="https://llmsessions.wykw.it/">
+<meta name="theme-color" content="#12131c">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="llm-sessions">
+<meta property="og:title" content="llm-sessions — every coding-agent session, findable again">
+<meta property="og:description" content="One terminal UI over the local history of 11 coding agents. Grouped by project, searchable, resumable, read-only.">
+<meta property="og:url" content="https://llmsessions.wykw.it/">
+<meta property="og:image" content="https://llmsessions.wykw.it/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The llm-sessions terminal UI: workspaces, sessions with subagents, and a transcript side by side.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="llm-sessions — every coding-agent session, findable again">
+<meta name="twitter:description" content="One terminal UI over the local history of 11 coding agents. Grouped by project, searchable, resumable, read-only.">
+<meta name="twitter:image" content="https://llmsessions.wykw.it/assets/og.png">
+
+<link rel="preload" href="/assets/fonts/ibm-plex-sans-latin-600-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/assets/fonts/ibm-plex-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="top">
+  <div class="wrap top-row">
+    <a class="mark" href="/" aria-label="llm-sessions home"><span class="dot" aria-hidden="true"></span>llm-sessions</a>
+    <nav aria-label="Primary">
+      <a href="#features">What it does</a>
+      <a href="#start">Install</a>
+      <a href="https://gitlab.com/wykwit/llm-sessions">Source</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+
+  <section class="hero">
+    <div class="wrap">
+      <h1>Every agent session,<br>findable again.</h1>
+      <p class="lede">llm-sessions reads the history your coding agents already keep on disk and answers one question: <em>what happened in this project?</em> Claude Code, Codex, OpenCode and eight more, merged into one list.</p>
+      <div class="cta">
+        <pre class="cmd" aria-label="Install command"><code><span class="prompt" aria-hidden="true">$ </span>cargo install llm-sessions</code></pre>
+        <a class="btn" href="https://gitlab.com/wykwit/llm-sessions">View the source on GitLab</a>
+      </div>
+      <p class="fine">Free, MIT-licensed, Linux. Requires Rust 1.96+.</p>
+    </div>
+    <figure class="shot shot-hero wrap-wide">
+      <img src="/assets/overview.png" width="1636" height="1034" fetchpriority="high"
+           alt="The llm-sessions terminal UI. Left: workspaces such as ~/code/llm-usage-monitor and ~/code/web-store. Middle: that workspace's sessions from omp, claude and codex, with two subagents nested under a live session. Right: the session's transcript with thinking, tool calls and changed files.">
+      <figcaption>Workspaces, sessions and transcript in one terminal. Sample data.</figcaption>
+    </figure>
+  </section>
+
+  <section class="pain" aria-labelledby="pain-h">
+    <div class="wrap narrow">
+      <h2 id="pain-h">The fix exists. It's buried in a terminal that closed.</h2>
+      <p>Last Tuesday an agent tracked down that rounding bug, explained it, and patched it. Today you need the explanation again. Which agent was it? Which repo, which worktree? Every agent keeps its own history, in its own format, in its own hidden folder, and none of them shows you the others.</p>
+      <ul class="stores" aria-label="Where a few agents keep their history">
+        <li><span>Claude Code</span><code>~/.claude/projects/&lt;dir&gt;/*.jsonl</code></li>
+        <li><span>Codex</span><code>~/.codex/sessions/**/rollout-*.jsonl</code></li>
+        <li><span>OpenCode</span><code>~/.local/share/opencode/opencode.db</code></li>
+        <li><span>Gemini CLI</span><code>~/.gemini/tmp/&lt;hash&gt;/chats/*.json</code></li>
+      </ul>
+      <p>llm-sessions reads all of them, where they already are. Nothing to import, no account, nothing to set up before the first run.</p>
+    </div>
+  </section>
+
+  <section id="features" class="features" aria-labelledby="features-h">
+    <div class="wrap">
+      <h2 id="features-h">What it does</h2>
+
+      <article class="feature">
+        <div class="copy">
+          <h3>One history, organized by project</h3>
+          <p>Every agent's sessions in one list, grouped by the repository they ran in. Worktrees roll up to their main repo. Subagents and forks nest under the session that started them, so a long delegated task reads as one tree, not twelve loose entries.</p>
+        </div>
+<pre class="term" aria-label="Example output of llm-sessions workspaces"><code><span class="p">$</span> llm-sessions workspaces
+ 102  ~/code/web-store         claude omp opencode
+  43  ~/code/pricing-service   codex omp opencode
+ 101  ~/code/llm-usage-monitor codex opencode</code></pre>
+      </article>
+
+      <article class="feature">
+        <div class="copy">
+          <h3>Search what was said, not just titles</h3>
+          <p>Filter as you type, or build a local full-text index and search inside every transcript. One small query language works everywhere: by agent, branch, model, date, cost, or whether a session is live right now.</p>
+<pre class="term term-sm" aria-label="Search examples"><code><span class="p">$</span> llm-sessions index
+<span class="p">$</span> llm-sessions search rounding discount
+<span class="p">$</span> llm-sessions list -q 'agent:codex after:7d'</code></pre>
+        </div>
+        <figure class="shot">
+          <img src="/assets/search.png" width="1636" height="1034" loading="lazy" decoding="async"
+               alt="Full-text search in llm-sessions: the session list narrowed to matches, with a Claude transcript about fixing rounding in a tiered discount calculation open on the right.">
+          <figcaption>Full-text search, transcript open on the match. Sample data.</figcaption>
+        </figure>
+      </article>
+
+      <article class="feature">
+        <div class="copy">
+          <h3>Pick up where you left off</h3>
+          <p>Found it? Copy the agent's own resume command, or quit and have it printed for you. Send a follow-up message to a session without leaving the list. Copy a reply, or export the whole conversation as Markdown for a ticket or a PR.</p>
+        </div>
+<pre class="term" aria-label="Resume and export keys and commands"><code><span class="k">y r</span>   copy the resume command
+<span class="k">r</span>     quit, printing the resume command
+<span class="k">i</span>     send one message to the session
+<span class="k">y y</span>   copy the selected reply
+
+<span class="p">$</span> llm-sessions show &lt;id&gt; --format md -o out.md</code></pre>
+      </article>
+
+      <article class="feature">
+        <div class="copy">
+          <h3>See what's running, here and elsewhere</h3>
+          <p>Live sessions are marked, and projects with live work list first. Follow one as it writes, list every running agent, or jump your tmux focus straight to it. Add machines over SSH and their sessions appear beside yours. Prefer a browser? A token-protected web dashboard shows live sessions by status.</p>
+          <dl class="legend" aria-label="Liveness markers">
+            <div><dt><span class="live-exact" aria-hidden="true">●</span> exact</dt><dd>a process holds the session file open</dd></div>
+            <div><dt><span class="live-inferred" aria-hidden="true">○</span> inferred</dt><dd>matching agent running inside the workspace</dd></div>
+            <div><dt><span class="live-recent" aria-hidden="true">·</span> recent</dt><dd>written recently, nothing attached</dd></div>
+          </dl>
+        </div>
+        <figure class="shot">
+          <img src="/assets/dashboard.webp" width="1280" height="1425" loading="lazy" decoding="async"
+               alt="The llm-sessions web dashboard: sessions grouped by running and idle status, fleet totals, a sessions-per-day heatmap, and per-agent and per-workspace breakdowns.">
+          <figcaption><code>llm-sessions serve --dashboard</code>. Sample data.</figcaption>
+        </figure>
+      </article>
+
+      <article class="feature">
+        <div class="copy">
+          <h3>Read-only by design</h3>
+          <p>Your agents' history stays exactly as they wrote it. The only thing llm-sessions ever writes is archive state, natively where the agent supports it, otherwise in its own small database. Credential files are never opened. Pass <code>--read-only</code> and even that is off. Records it doesn't recognize still show up as raw JSON, so a session always opens.</p>
+        </div>
+<pre class="term" aria-label="Read-only guarantees"><code><span class="p">$</span> llm-sessions --read-only
+<span class="c"># blocks archiving, indexing, host edits,
+# bookmarks, sending messages, tmux focus</span>
+
+<span class="p">$</span> llm-sessions serve --token &lt;t&gt;
+<span class="c"># HTTP API: GET routes and one WebSocket.
+# No writes, no resume.</span></code></pre>
+      </article>
+    </div>
+  </section>
+
+  <section class="who" aria-labelledby="who-h">
+    <div class="wrap">
+      <h2 id="who-h">Who it's for</h2>
+      <ul class="who-list">
+        <li><strong>You use more than one coding agent.</strong> Claude Code for one thing, Codex or OpenCode for another, and the history is split across all of them.</li>
+        <li><strong>You juggle many repos and worktrees.</strong> You want to open a project and see every conversation that touched it.</li>
+        <li><strong>Your agents run on other machines too.</strong> A dev box, a build server, a laptop: one list over SSH, or over HTTP to another llm-sessions.</li>
+        <li><strong>You live in the terminal.</strong> Vim-style keys, tmux integration, JSON output and templates for scripts.</li>
+      </ul>
+
+      <div class="agents">
+        <h3>Reads history from</h3>
+        <ul class="agent-list">
+          <li>Claude Code</li><li>Codex</li><li>OpenCode</li><li>Copilot CLI</li><li>Cursor CLI</li><li>Gemini CLI</li><li>Goose</li><li>Kilo</li><li>Hermes</li><li>OMP</li><li>OpenClaw</li>
+        </ul>
+        <p class="fine">Agents you don't have are skipped. Not supported: Cursor GUI, Antigravity, Devin.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="start" class="start" aria-labelledby="start-h">
+    <div class="wrap narrow">
+      <h2 id="start-h">Quick start</h2>
+      <ol class="steps">
+        <li>
+          <p>Install from crates.io.</p>
+          <pre class="term"><code><span class="p">$</span> cargo install llm-sessions</code></pre>
+        </li>
+        <li>
+          <p>Run it. Browse workspaces, then sessions, then transcripts. Press <kbd>?</kbd> for every key.</p>
+          <pre class="term"><code><span class="p">$</span> llm-sessions</code></pre>
+        </li>
+        <li>
+          <p>Optional: build the search index to search inside transcripts.</p>
+          <pre class="term"><code><span class="p">$</span> llm-sessions index
+<span class="p">$</span> llm-sessions search &lt;words&gt;</code></pre>
+        </li>
+      </ol>
+      <p class="fine">Linux only: live-session detection reads <code>/proc</code>. Requires Rust 1.96+. Build with <code>--no-default-features</code> for a CLI and TUI without the HTTP server.</p>
+    </div>
+  </section>
+
+  <section class="end">
+    <div class="wrap narrow">
+      <h2>Stop losing the good sessions.</h2>
+      <p>Open source under the MIT license. Read the code, file an issue, or send a patch.</p>
+      <a class="btn" href="https://gitlab.com/wykwit/llm-sessions">gitlab.com/wykwit/llm-sessions</a>
+    </div>
+  </section>
+
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-row">
+    <span>llm-sessions · MIT</span>
+    <a href="https://gitlab.com/wykwit/llm-sessions">Source</a>
+  </div>
+</footer>
+</body>
+</html>

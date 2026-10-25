@@ -1,0 +1,22 @@
+// Cloudflare Worker serving the llm-sessions landing page as static assets.
+// No Worker script: every request is answered from ./public.
+// Deploy from this directory with `npx wrangler deploy` (see DEPLOY.md).
+{
+  "name": "llm-sessions-landing",
+  "compatibility_date": "2026-10-01",
+  "assets": {
+    "directory": "./public",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "none"
+  },
+
+  // Custom domain: uncomment once the subdomain is chosen. The zone (wykw.it)
+  // must be active in the same Cloudflare account; Cloudflare then creates the
+  // DNS record and certificate on deploy.
+  // "routes": [
+  //   { "pattern": "llmsessions.wykw.it", "custom_domain": true }
+  // ],
+
+  // Keep the *.workers.dev preview URL; set to false once the custom domain is live.
+  "workers_dev": true
+}
