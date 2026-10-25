@@ -10,12 +10,12 @@
     "not_found_handling": "none"
   },
 
-  // Custom domain: uncomment once the subdomain is chosen. The zone (wykw.it)
-  // must be active in the same Cloudflare account; Cloudflare then creates the
-  // DNS record and certificate on deploy.
-  // "routes": [
-  //   { "pattern": "llmsessions.wykw.it", "custom_domain": true }
-  // ],
+  // Custom domain: llm-sessions.wykw.it. Pending DNS: the zone (wykw.it) must be
+  // active in the same Cloudflare account; Cloudflare then creates the DNS
+  // record and certificate on deploy.
+  "routes": [
+    { "pattern": "llm-sessions.wykw.it", "custom_domain": true }
+  ],
 
   // Keep the *.workers.dev preview URL; set to false once the custom domain is live.
   "workers_dev": true

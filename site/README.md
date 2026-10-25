@@ -6,7 +6,8 @@ Deployment: `wrangler.jsonc`, see `DEPLOY.md`.
 ## Claims and where they come from
 
 Every product claim on the page is taken from the repo's `README.md` (R) or
-`CONTEXT.md` (C). Section names below are the headings in those files.
+`CONTEXT.md` (C); the Apps section from the app repo's `README.md` (A,
+https://gitlab.com/wykwit/llm-sessions-app). Section names below are the headings in those files.
 
 | Page claim | Source |
 |---|---|
@@ -33,6 +34,14 @@ Every product claim on the page is taken from the repo's `README.md` (R) or
 | Install `cargo install llm-sessions`; Rust 1.96+; Linux only because liveness reads `/proc`; `--no-default-features` drops the HTTP server | R *Install* |
 | MIT license | R *License*, `LICENSE` |
 | Repo URL `gitlab.com/wykwit/llm-sessions` | `Cargo.toml` `repository` |
+| Apps: voice client for llm-sessions; ask about the fleet out loud; model answers by calling the `serve` API as tools and speaks back | A intro |
+| Android app plus Linux desktop CLI over the same JVM core; desktop: typed questions, mic, global push-to-talk | A intro; A *Features* (Desktop CLI) |
+| Read-only: reports on agents, does not control them | A intro |
+| Any OpenAI-compatible provider; the listed examples; Gemini key only needed when something runs on Gemini | A *Features* (Custom inference providers) |
+| Barge-in, screen-off foreground service, follow sessions with spoken status changes | A *Features* (Hands-free use, Ten fleet tools) |
+| Example questions (live sessions, what one is doing, cost) | A *Features* (fleet tools: live status, session details, usage); illustrative phrasing |
+| `LLMS_TOKEN=… llm-sessions serve --bind 0.0.0.0:8787`; needs v0.4.0+; Android 8.0+ | A *Build and run*, *Requirements* |
+| `app-voice.png`, `app-provider.png` | A `docs/screenshots/main.png`, `provider-editor.png`, copied |
 
 Not claimed anywhere: user counts, benchmarks, pricing, other platforms, or
 agents outside the *Sources* table. The scan time (~80 ms) from *Design notes*
@@ -50,4 +59,4 @@ illustrative scenario, matching the sample transcript in `search.png`.
 - Fonts: IBM Plex Sans 400/600 and IBM Plex Mono 400, latin subset, from
   `@fontsource`, self-hosted; SIL Open Font License 1.1 in `public/assets/fonts/OFL.txt`.
 - Absolute URLs (`canonical`, `og:*`, `twitter:image`) assume
-  `https://llmsessions.wykw.it/`; change them if the hostname changes.
+  `https://llm-sessions.wykw.it/`; change them if the hostname changes.

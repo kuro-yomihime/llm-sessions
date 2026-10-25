@@ -181,6 +181,15 @@ nav a:hover { color: var(--text); }
 .steps p { color: var(--text); }
 .steps .term { margin-top: 0.75rem; }
 
+/* apps */
+.apps { padding: clamp(4rem, 9vw, 7rem) 0; background: var(--bg-2); border-block: 1px solid var(--line); }
+.apps h2 + .feature { margin-top: 1rem; border-bottom: 0; }
+.app-points { list-style: none; margin: 1.25rem 0 0; padding: 0; }
+.app-points li { padding: 0.7rem 0; border-top: 1px solid var(--line); color: var(--muted); max-width: 60ch; }
+.app-points strong { color: #f1f3fa; font-weight: 600; }
+.apps .cta { margin-top: 1.5rem; }
+.phones { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; max-width: 26rem; justify-self: center; }
+
 /* closing */
 .end { padding: clamp(3.5rem, 8vw, 6rem) 0 clamp(4.5rem, 10vw, 7rem); text-align: center; }
 .end .narrow { margin-inline: auto; }

@@ -28,7 +28,7 @@ deploy` after any change in `public/`; only changed files are uploaded.
 ## Custom domain (the one DNS step)
 
 1. In `wrangler.jsonc`, uncomment the `routes` block and set the hostname
-   (default `llmsessions.wykw.it`).
+   (default `llm-sessions.wykw.it`).
 2. DNS: the `wykw.it` zone must be active in the same Cloudflare account, and
    there must be **no existing DNS record** for the subdomain (delete any
    `llmsessions` A/AAAA/CNAME record first). On the next `npx wrangler deploy`,
