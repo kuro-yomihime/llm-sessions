@@ -293,8 +293,9 @@ curl -H "Authorization: Bearer $LLMS_TOKEN" 'http://host:8787/v1/sessions?q=live
   against `/proc` at request time: a session an agent opened since the last
   scan is not resumed, and neither is one when `/proc` cannot show who holds
   it (`409`). It needs `--token` and is refused under `--read-only`.
-- A delivery turns `delivered` only after the server has rescanned, so the
-  transcript read next contains the agent's answer. A second message to a
+- A delivery turns `delivered` only after the server has published a scan
+  begun after the agent exited, so the transcript read next contains the
+  agent's answer; until then it stays `pending`. A second message to a
   session whose delivery is still pending gets `409`.
 - Token required (≥16 chars). `--no-auth` works on loopback only.
 - No TLS: put a reverse proxy in front when off loopback.

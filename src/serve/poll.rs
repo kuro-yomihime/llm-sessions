@@ -2,6 +2,7 @@
 //! immutable [`Snapshot`] published to every reader.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -101,16 +102,22 @@ pub(super) fn publish(tx: &watch::Sender<Arc<Snapshot>>, snapshot: Snapshot) {
 }
 
 /// A handle to ask the poller for a scan before its timer fires, and to
-/// know when that scan has been published. A delivery that just finished
+/// know when such a scan has been published. A delivery that just finished
 /// uses it: the turn the agent wrote must be in the snapshot before the
 /// delivery reports done, or the transcript a client reads next would be
 /// served from a row whose `updated` predates it.
+///
+/// Only a scan that *began* after the request answers it: one already
+/// running may have read the session before the agent wrote its turn.
+/// Requests are numbered; each scan notes the newest number when it
+/// begins, and publishing it answers every request up to that one.
 #[derive(Default)]
 pub(super) struct Rescan {
     wake: Notify,
-    /// Counts published scans; a waiter subscribes, wakes the poller, and
-    /// returns once the count moves.
-    ticks: watch::Sender<u64>,
+    /// Requests made so far: the newest request's ticket.
+    requests: AtomicU64,
+    /// The newest ticket a published scan began after.
+    answered: watch::Sender<u64>,
 }
 
 impl Rescan {
@@ -119,17 +126,36 @@ impl Rescan {
         self.wake.notified().await;
     }
 
-    /// The poller published a scan.
-    pub fn published(&self) {
-        self.ticks.send_modify(|count| *count += 1);
+    /// The poller is about to scan: every request made so far will see
+    /// what it reads. Hand the result to [`Self::published`].
+    pub fn begin(&self) -> u64 {
+        self.requests.load(Ordering::SeqCst)
     }
 
-    /// Ask for a scan now and wait until one is published, or until
-    /// `patience` runs out: a stuck scan delays a report, never a server.
-    pub async fn now(&self, patience: Duration) {
-        let mut published = self.ticks.subscribe();
+    /// The poller published the scan it began at `generation`.
+    pub fn published(&self, generation: u64) {
+        self.answered.send_if_modified(|answered| {
+            let newer = generation > *answered;
+            if newer {
+                *answered = generation;
+            }
+            newer
+        });
+    }
+
+    /// Ask for a scan now. The ticket is answered by the first published
+    /// scan that began after this call, never by one already running.
+    pub fn request(&self) -> u64 {
+        let ticket = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
         self.wake.notify_one();
-        let _ = tokio::time::timeout(patience, published.changed()).await;
+        ticket
+    }
+
+    /// Resolves once `ticket` is answered.
+    pub async fn answered(&self, ticket: u64) {
+        let mut answered = self.answered.subscribe();
+        // `self` holds the sender, so the channel never closes under us.
+        let _ = answered.wait_for(|&answered| answered >= ticket).await;
     }
 }
 

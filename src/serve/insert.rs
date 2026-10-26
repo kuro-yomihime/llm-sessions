@@ -11,8 +11,9 @@
 //! exit.
 //!
 //! A delivery is `pending` until the agent exits, then `delivered` or
-//! `failed`. The flip waits for one rescan, so a client that sees
-//! `delivered` and reads the transcript gets the turn the agent wrote.
+//! `failed`. The flip waits for a scan that began after the agent exited,
+//! so a client that sees `delivered` and reads the transcript gets the turn
+//! the agent wrote; while no such scan is published, it stays `pending`.
 //! Finished records are kept for a while so a client that polls slowly
 //! still finds its answer; pending ones are never dropped.
 
@@ -42,8 +43,8 @@ const RETAINED: usize = 64;
 /// How often pending deliveries are checked on.
 const REAP: Duration = Duration::from_millis(100);
 
-/// Longest a finished delivery waits for the rescan it asked for before
-/// reporting anyway.
+/// How long a finished delivery waits for the rescan it asked for before
+/// saying so and asking again. It is never reported without one.
 const RESCAN_PATIENCE: Duration = Duration::from_secs(30);
 
 /// Largest message body accepted, in bytes: far above any prompt a person
@@ -243,6 +244,15 @@ impl Deliveries {
 pub(super) async fn reap_forever(
     deliveries: Arc<Deliveries>,
     rescan: Arc<Rescan>,
+    stopped: watch::Receiver<bool>,
+) {
+    reap_every(deliveries, rescan, RESCAN_PATIENCE, stopped).await;
+}
+
+async fn reap_every(
+    deliveries: Arc<Deliveries>,
+    rescan: Arc<Rescan>,
+    patience: Duration,
     mut stopped: watch::Receiver<bool>,
 ) {
     let mut interval = tokio::time::interval(REAP);
@@ -255,7 +265,24 @@ pub(super) async fn reap_forever(
         if done.is_empty() {
             continue;
         }
-        rescan.now(RESCAN_PATIENCE).await;
+        // Asked only now that these agents have exited, so the scan that
+        // answers began after they wrote their turns.
+        let ticket = rescan.request();
+        loop {
+            tokio::select! {
+                answered = tokio::time::timeout(patience, rescan.answered(ticket)) => {
+                    if answered.is_ok() {
+                        break;
+                    }
+                    eprintln!(
+                        "llm-sessions: no rescan published in {}s; finished deliveries stay pending until one is",
+                        patience.as_secs()
+                    );
+                    rescan.request();
+                }
+                _ = stopped.changed() => return,
+            }
+        }
         deliveries.settle(done);
     }
 }
@@ -680,6 +707,25 @@ mod tests {
         drop(deliveries);
     }
 
+    /// Wait for delivery `id` to leave `pending`; its state then.
+    async fn reported(deliveries: &Deliveries, id: u64) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = deliveries.get(id).unwrap()["state"].clone();
+            if state != "pending" {
+                return state;
+            }
+            assert!(Instant::now() < deadline, "never reported");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Answer the reaper's request as the poller does: a scan begun now.
+    fn scan(rescan: &Rescan) {
+        let generation = rescan.begin();
+        rescan.published(generation);
+    }
+
     /// The reaper reports a delivery only after the poller published the
     /// scan it asked for, so the transcript a client reads next has the turn.
     #[tokio::test]
@@ -695,14 +741,61 @@ mod tests {
         rescan.requested().await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(deliveries.get(1).unwrap()["state"], "pending");
-        rescan.published();
+        scan(&rescan);
+        assert_eq!(reported(&deliveries, 1).await, "delivered");
+    }
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while deliveries.get(1).unwrap()["state"] == "pending" {
-            assert!(Instant::now() < deadline, "never reported");
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    /// A scan already running when the agent exits may have read the
+    /// session before its turn was written: publishing it answers nothing.
+    /// Only the scan begun after the request does.
+    #[tokio::test]
+    async fn a_scan_in_flight_at_the_request_does_not_report_a_delivery() {
+        let (app, deliveries) = harness(Some("exit 0"), true);
+        let deliveries = deliveries.unwrap();
+        let rescan = Arc::new(Rescan::default());
+        let (_stop, stopped) = watch::channel(false);
+        // An earlier request, already taken up: the scan for it begins,
+        // and has read the rows, before the agent writes anything.
+        rescan.request();
+        rescan.requested().await;
+        let in_flight = rescan.begin();
+        tokio::spawn(reap_forever(deliveries.clone(), rescan.clone(), stopped));
+        assert_eq!(post(&app, "idle-2", "hello").await.0, StatusCode::ACCEPTED);
+
+        rescan.requested().await;
+        rescan.published(in_flight);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(deliveries.get(1).unwrap()["state"], "pending");
+        scan(&rescan);
+        assert_eq!(reported(&deliveries, 1).await, "delivered");
+    }
+
+    /// A rescan that never comes leaves the delivery pending, and the reaper
+    /// asks again, rather than reporting a turn no snapshot shows.
+    #[tokio::test]
+    async fn without_a_rescan_a_delivery_stays_pending() {
+        let (app, deliveries) = harness(Some("exit 0"), true);
+        let deliveries = deliveries.unwrap();
+        let rescan = Arc::new(Rescan::default());
+        let (_stop, stopped) = watch::channel(false);
+        let patience = Duration::from_millis(100);
+        tokio::spawn(reap_every(
+            deliveries.clone(),
+            rescan.clone(),
+            patience,
+            stopped,
+        ));
+        assert_eq!(post(&app, "idle-2", "hello").await.0, StatusCode::ACCEPTED);
+
+        rescan.requested().await;
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(5), rescan.requested())
+                .await
+                .expect("asked again once its patience ran out");
         }
-        assert_eq!(deliveries.get(1).unwrap()["state"], "delivered");
+        assert_eq!(deliveries.get(1).unwrap()["state"], "pending");
+        scan(&rescan);
+        assert_eq!(reported(&deliveries, 1).await, "delivered");
     }
 
     #[test]

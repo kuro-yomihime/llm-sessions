@@ -70,9 +70,11 @@ line here when a module is named after a concept not yet listed.
 - **Delivery** (`runtime::insert`, `serve::insert`) — one message on its way
   through an agent CLI, polled until the CLI exits. Over HTTP it is a
   record (`pending`, `delivered`, `failed`) that turns final only after the
-  poller has rescanned, so the next transcript read shows the agent's turn.
+  poller has published a scan begun after the CLI exited, so the next
+  transcript read shows the agent's turn.
 - **Rescan** (`serve::poll::Rescan`) — the handle that asks the poller for a
-  scan before its timer and reports when one is published.
+  scan before its timer and reports when a scan begun after the request is
+  published; one already running does not count.
 - **Federation gateway** — an observer that publishes sessions reached
   through its configured peers as well as its own origin. Access to the
   gateway's catalog is authorized by its server token.
