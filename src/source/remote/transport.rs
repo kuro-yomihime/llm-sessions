@@ -556,15 +556,19 @@ pub(super) fn missing_sqlite3_script(home: &str, agent: &str, db: &str) -> Strin
 const OWNER_INVENTORY_SCRIPT: &str = r#"panes=$(tmux list-panes -a -F '#{session_name}	#{window_index}	#{pane_index}	#{pane_pid}	#{pane_current_command}	#{pane_current_path}' 2>/dev/null) || panes=''
 if [ -n "$panes" ]; then printf '%s\n' "$panes" | awk -F'\t' 'NF >= 6 { printf "T\t%s\t%s\t%s\t%s\t%s\t%s", $1, $2, $3, $4, $5, $6; for (i = 7; i <= NF; i++) printf "\t%s", $i; printf "\n" }'; fi
 panepids=" $(tmux list-panes -a -F '#{pane_pid}' 2>/dev/null | tr '\n' ' ')"
+nl='
+'
 for d in $(grep -l -a -- omp /proc/[0-9]*/cmdline 2>/dev/null); do
   [ -r "$d" ] || continue
   pid=${d#/proc/}
   pid=${pid%/cmdline}
-  cmd=$(tr '\0' ' ' < "$d" 2>/dev/null) || continue
-  [ -n "$cmd" ] || continue
-  case " $cmd " in *" __omp_worker"*|*" daemon "*) continue ;; esac
-  set -- $cmd
-  argv0=${1##*/}
+  # One argument per line, never word-split: an executable path may hold
+  # spaces, and an argument merely containing ` daemon ` is no broker.
+  args=$(tr '\0' '\n' < "$d" 2>/dev/null) || continue
+  [ -n "$args" ] || continue
+  case "$nl$args$nl" in *"${nl}__omp_worker"*|*"${nl}daemon${nl}"*) continue ;; esac
+  argv0=${args%%"$nl"*}
+  argv0=${argv0##*/}
   [ "$argv0" = "omp" ] || continue
   p=$pid
   panepid=0
@@ -670,6 +674,61 @@ fi
                 .any(|line| line == expected),
             "the exact open transcript must resolve to its ancestor pane"
         );
+    }
+
+    /// argv crosses `/proc` NUL-delimited: an executable whose directory
+    /// holds spaces is still `omp`, an argument merely containing ` daemon `
+    /// is no broker, and a real `daemon` argument still excludes a helper.
+    #[test]
+    fn owner_inventory_keeps_argv_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join(".omp/agent/sessions/project/session.jsonl");
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        std::fs::write(&session, "{}").unwrap();
+        let tools = dir.path().join("agent tools");
+        std::fs::create_dir(&tools).unwrap();
+        let program = tools.join("omp");
+        std::fs::copy("/bin/bash", &program).unwrap();
+        // `; :` keeps bash from exec'ing `sleep` in its place.
+        let spawn = |extra: &str| {
+            Command::new(&program)
+                .args(["-c", "sleep 60; :", "omp", extra])
+                .stdin(std::fs::File::open(&session).unwrap())
+                .spawn()
+                .unwrap()
+        };
+        let mut agent = spawn("my daemon notes");
+        let mut broker = spawn("daemon");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for pid in [agent.id(), broker.id()] {
+            while !std::fs::read(format!("/proc/{pid}/cmdline"))
+                .unwrap_or_default()
+                .starts_with(program.as_os_str().as_encoded_bytes())
+            {
+                assert!(std::time::Instant::now() < deadline, "agent did not start");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let output = Command::new("/bin/sh")
+            .args(["-c", OWNER_INVENTORY_SCRIPT])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .output()
+            .unwrap();
+        let (agent_pid, broker_pid) = (agent.id(), broker.id());
+        for child in [&mut agent, &mut broker] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let held_by = |pid: u32| {
+            stdout.lines().any(|line| {
+                line.starts_with(&format!("P\t{pid}\t"))
+                    && line.ends_with(&format!("\t{}", session.display()))
+            })
+        };
+        assert!(held_by(agent_pid), "{stdout}");
+        assert!(!held_by(broker_pid), "{stdout}");
     }
 
     #[test]
