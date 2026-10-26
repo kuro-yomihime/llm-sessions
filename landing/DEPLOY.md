@@ -1,7 +1,9 @@
 # Deploying the landing page
 
 `landing/site/` is the whole site: plain HTML, CSS, fonts, and images. No
-build step. Any static host can serve it as the web root.
+build step. It is deployed as a Cloudflare Worker with static assets
+(`landing/wrangler.jsonc`, no Worker script); any static host can also serve
+it as the web root.
 
 Release copy currently targets v0.5.0, matching `Cargo.toml`. Keep the
 visible release and JSON-LD `softwareVersion` in `site/index.html` aligned
@@ -19,32 +21,38 @@ The absolute URL appears in these files; replace it if the domain changes:
 - `site/robots.txt`: `Sitemap:` line
 - `site/sitemap.xml`: both `<loc>` entries
 - `site/llms.txt`: the Homepage link
+- `wrangler.jsonc`: the commented-out `routes` pattern
 
-## Cloudflare Pages (about 2 minutes once the account side is chosen)
-
-Dashboard: Workers & Pages → Create → Pages → connect the Git repository,
-then:
-
-- Production branch: the branch that carries `landing/`
-- Build command: none
-- Build output directory: `landing/site`
-
-Or upload directly with Wrangler:
+## Cloudflare Worker (static assets)
 
 ```sh
-npx wrangler pages deploy landing/site --project-name llm-sessions
+cd landing
+npx wrangler login              # once per machine
+npx wrangler deploy --dry-run   # validates config, uploads nothing
+npx wrangler deploy
 ```
 
-Then add the custom domain under the project's Custom domains tab. On a
-zone already in the account, Cloudflare creates the DNS record itself.
+The first deploy creates the Worker `llm-sessions-landing` at
+`https://llm-sessions-landing.<account>.workers.dev`. Re-run
+`npx wrangler deploy` after any change in `site/`; only changed files are
+uploaded.
 
-`site/_headers` is Cloudflare Pages syntax: it serves `llms.txt` as
-`text/markdown` and caches fonts for a year. Other hosts ignore it.
+Custom domain, once the hostname is approved:
+
+1. In `wrangler.jsonc`, uncomment the `routes` block and set the hostname.
+2. The zone must be active in the same Cloudflare account, with **no
+   existing DNS record** for the subdomain. On the next deploy Cloudflare
+   creates the DNS record and TLS certificate for the Custom Domain itself.
+3. Optionally set `"workers_dev": false` to retire the workers.dev URL.
+
+`site/_headers` uses Cloudflare's static-assets syntax: it serves `llms.txt`
+as `text/markdown` and caches fonts for a year. Other hosts ignore it.
 
 ## Local preview
 
 ```sh
 python3 -m http.server 8000 --directory landing/site
+# or, with the Worker runtime: cd landing && npx wrangler dev
 ```
 
 Paths are root-relative (`/styles.css`), so serve `landing/site` as the web
@@ -60,3 +68,7 @@ root, not a subdirectory.
   repository root. Refresh them when those change.
 - `site/fonts/` holds JetBrains Mono 400 and 700, subset to Latin plus box
   drawing and the TUI's symbols (SIL OFL 1.1, `site/fonts/OFL.txt`).
+- `site/assets/apps/` are copies of the
+  [llm-sessions-app](https://gitlab.com/wykwit/llm-sessions-app) screenshots
+  `docs/screenshots/main.png` (`voice.png`) and `provider-editor.png`
+  (`provider.png`). The apps pane copy follows that repository's README.
