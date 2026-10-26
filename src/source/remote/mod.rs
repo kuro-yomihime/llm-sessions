@@ -660,7 +660,9 @@ observed=$(printf '%s' "$observed" | tr 'ABCDEF' 'abcdef')
 /// competing writer and the send is refused. One directory both fields
 /// name is scanned once, and a row with no session file and no directory
 /// to inspect cannot be checked at all, so it is refused rather than run
-/// blind. `$1` is the session path (empty for a locator without one),
+/// blind. Both directories are resolved to their physical paths, as
+/// `/proc` reports a cwd, and one that exists but cannot be resolved is
+/// refused. `$1` is the session path (empty for a locator without one),
 /// `$2` the workspace (empty when unknown), `$3` the agent name, `$4`
 /// the recorded cwd; the CLI to exec follows as `$5` onward. Only the
 /// user's own processes are visible, exactly like the local `/proc` scan.
@@ -678,6 +680,15 @@ fi
 inspected=
 for dir in "$workspace" "$recorded_cwd"; do
     [ -n "$dir" ] || continue
+    # `/proc/<pid>/cwd` names the physical directory, so compare like with
+    # like: a recorded path through a symlink is resolved first. A path
+    # that exists but cannot be resolved cannot be checked, so it refuses.
+    if [ -e "$dir" ] || [ -L "$dir" ]; then
+        physical=$(CDPATH= cd -P -- "$dir" 2>/dev/null && pwd -P) ||
+            fail "cannot resolve $dir to check for a running $agent"
+        [ -n "$physical" ] || fail "cannot resolve $dir to check for a running $agent"
+        dir=$physical
+    fi
     [ "$dir" = "$inspected" ] && continue
     inspected=$dir
     for cwd in /proc/[0-9]*/cwd; do
@@ -1993,6 +2004,85 @@ mod tests {
             String::from_utf8_lossy(&blind.stderr)
         );
         assert!(blind.stdout.is_empty());
+    }
+
+    /// A database-backed Hermes row has no session file for the fd check,
+    /// and its recorded cwd may name the directory through a symlink while
+    /// `/proc` reports the physical one: the guard must still see the live
+    /// Hermes there, through either field, and refuse a directory it cannot
+    /// resolve rather than run unchecked.
+    #[test]
+    fn idle_guard_resolves_symlinked_directories_before_comparing() {
+        use std::os::unix::process::CommandExt;
+
+        struct Kill(std::process::Child);
+        impl Drop for Kill {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(state.join("llm-sessions")).unwrap();
+        std::fs::write(state.join("llm-sessions/origin-id"), format!("{B}\n")).unwrap();
+        let physical = dir.path().join("physical");
+        std::fs::create_dir(&physical).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&physical, &link).unwrap();
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &dangling).unwrap();
+        let ready = dir.path().join("agent-ready");
+        let _agent = Kill(
+            std::process::Command::new("sh")
+                .arg0("hermes")
+                .arg("-c")
+                .arg(format!(
+                    "cd {physical:?} && printf ok > {ready:?} && while :; do sleep 1; done"
+                ))
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            ready.exists(),
+            "the agent process never reached its directory"
+        );
+        let script = format!("{ORIGIN_PRELUDE}{IDLE_GUARD}");
+        let run = |workspace: &std::path::Path, recorded_cwd: &std::path::Path| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .args(["delivery", B, ""])
+                .arg(workspace)
+                .arg("hermes")
+                .arg(recorded_cwd)
+                .args(["/bin/echo", "DISPATCHED"])
+                .env("XDG_STATE_HOME", &state)
+                .output()
+                .unwrap()
+        };
+        let none = std::path::Path::new("");
+        for (workspace, recorded) in [(none, link.as_path()), (link.as_path(), none)] {
+            let busy = run(workspace, recorded);
+            assert!(!busy.status.success(), "{busy:?}");
+            assert!(
+                String::from_utf8_lossy(&busy.stderr).contains("looks like a running hermes"),
+                "{busy:?}"
+            );
+            assert!(busy.stdout.is_empty(), "{busy:?}");
+        }
+        let unresolvable = run(none, &dangling);
+        assert!(!unresolvable.status.success(), "{unresolvable:?}");
+        assert!(
+            String::from_utf8_lossy(&unresolvable.stderr).contains("cannot resolve"),
+            "{unresolvable:?}"
+        );
+        assert!(unresolvable.stdout.is_empty(), "{unresolvable:?}");
     }
 
     #[test]
