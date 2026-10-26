@@ -1,14 +1,15 @@
 //! Insert mode over HTTP: `POST /v1/sessions/{id}/messages` hands one
-//! message to a local session's agent exactly as the TUI's `i` does, and
-//! `/v1/deliveries` reports what became of it.
+//! message to a local session's agent through the TUI's local command
+//! route, and `/v1/deliveries` reports what became of it.
 //!
 //! Opt-in (`--allow-insert`): the routes exist only then, so a server
 //! started without the flag stays read-only by construction. The routing
-//! policy is [`insert::route`], shared with the TUI — one writer per
-//! conversation, subagents and remote rows refused — proven against a
-//! fresh `/proc` read at request time, not the poller's last scan. The
-//! agent writes the turn; this server only runs its CLI and reports the
-//! exit.
+//! policy is [`insert::route`], shared with the TUI's command harnesses —
+//! one writer per conversation, subagents and remote rows refused —
+//! proven against a fresh `/proc` read at request time, not the poller's
+//! last scan, by [`insert::reattribute`]. Configured gateway harnesses and
+//! SSH are the TUI's alone. The agent writes the turn; this server only
+//! runs its CLI (or the pane delivery script) and reports the exit.
 //!
 //! A delivery is `pending` until the agent exits, then `delivered` or
 //! `failed`. The flip waits for a scan that began after the agent exited,

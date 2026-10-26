@@ -207,6 +207,17 @@ impl Fleet {
                 .all(|process| process.agent != agent || process.descriptors_known)
     }
 
+    /// Every process holding `path` open, by exact descriptor. Unlike
+    /// [`Self::attribute`], which credits each process with one session for
+    /// display, this sees every transcript a process holds — what a writer
+    /// must check before assuming nobody runs a conversation.
+    pub fn holders<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = u32> + 'a {
+        self.processes
+            .iter()
+            .filter(move |process| process.open_sessions.iter().any(|open| open == path))
+            .map(|process| process.pid)
+    }
+
     /// Assign a [`Liveness`] to every session.
     ///
     /// Tier 1 is an exact fd match. Tier 2 is an inference from agent + cwd +

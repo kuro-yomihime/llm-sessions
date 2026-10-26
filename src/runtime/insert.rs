@@ -164,6 +164,12 @@ pub fn local_command(
 /// inferred owner claims the newest session in its workspace, and a parent
 /// is running while a subagent of it is. A remote row is returned as is;
 /// `fleet` knows nothing about another machine.
+///
+/// Attribution credits each process with one session, so a process holding
+/// another listed transcript first would leave this one looking free. Every
+/// exact holder is therefore checked on its own: a process with the
+/// session's file, or a subagent transcript under it, open makes the row
+/// `Live` in that process whatever attribution chose.
 pub fn reattribute(
     session: &SessionSummary,
     scan: &[SessionSummary],
@@ -185,10 +191,45 @@ pub fn reattribute(
     }
     fleet.attribute(&mut rows, time::OffsetDateTime::now_utc());
     let mut current = rows.pop().expect("the target was pushed last");
+    let holders = exact_holders(&current, &rows, fleet);
+    if let Some(&holder) = holders.first()
+        && !matches!(current.liveness, Liveness::Live { pid } if holders.contains(&pid))
+    {
+        current.liveness = Liveness::Live { pid: holder };
+    }
     if !current.liveness.is_running() && session.liveness.is_running() {
         current.liveness = session.liveness;
     }
     current
+}
+
+/// The processes holding `session`'s own file open or, when none does, the
+/// processes holding a transcript of one of its subagents (at any depth)
+/// open: the conversation runs wherever any of them is written, and its own
+/// file's holder is the one that can take a message.
+fn exact_holders(session: &SessionSummary, rows: &[SessionSummary], fleet: &Fleet) -> Vec<u32> {
+    let held = |row: &SessionSummary| match &row.locator {
+        Locator::File { path } => fleet.holders(path).collect(),
+        Locator::Row { .. } => Vec::new(),
+    };
+    let mut holders: Vec<u32> = held(session);
+    if !holders.is_empty() {
+        return holders;
+    }
+    let mut parents = vec![session.id.as_str()];
+    let mut seen = vec![session.id.as_str()];
+    while let Some(parent) = parents.pop() {
+        for child in rows.iter().filter(|row| {
+            row.subagent && row.source == session.source && row.parent.as_deref() == Some(parent)
+        }) {
+            if !seen.contains(&child.id.as_str()) {
+                seen.push(&child.id);
+                parents.push(&child.id);
+                holders.extend(held(child));
+            }
+        }
+    }
+    holders
 }
 
 /// Where the agent CLI runs: the agent resolves some sessions relative to
@@ -634,6 +675,40 @@ mod tests {
                 Err(Refusal::Gone {
                     pid: 71,
                     held: "is open"
+                })
+            );
+        }
+    }
+
+    /// Attribution credits each process with one session; one holding
+    /// another listed transcript first still holds the target — or, for a
+    /// parent, its subagent's transcript — and the target is not resumed.
+    #[test]
+    fn a_session_held_second_by_its_process_is_not_resumed() {
+        let idle = session("s1");
+        let parent = session("p1");
+        let mut child = session("c1");
+        child.subagent = true;
+        child.parent = Some("p1".into());
+        let scan = [session("other"), idle.clone(), parent.clone(), child];
+        for (target, holds) in [(&idle, "/store/s1.jsonl"), (&parent, "/store/c1.jsonl")] {
+            let mut process = Process::stub(70, SourceId::OpenCode, None);
+            process.open_sessions = vec!["/store/other.jsonl".into(), holds.into()];
+            let fleet = Fleet::of(vec![process]);
+            // The display attribution alone leaves the target free.
+            let mut rows = scan.to_vec();
+            fleet.attribute(&mut rows, time::OffsetDateTime::now_utc());
+            let row = rows.iter().find(|row| row.id == target.id).unwrap();
+            assert!(!row.liveness.is_running(), "{}", target.id);
+
+            let now = reattribute(target, &scan, &fleet);
+            assert_eq!(now.liveness, Liveness::Live { pid: 70 }, "{}", target.id);
+            assert_eq!(
+                route(&now, Some(&Agent), &fleet, "hi"),
+                Err(Refusal::Unreachable {
+                    pid: 70,
+                    held: "is open",
+                    pane: false
                 })
             );
         }

@@ -246,6 +246,66 @@ fn without_the_flag_the_server_stays_read_only() {
     assert_eq!(texts(&transcript), ["first question"]);
 }
 
+/// An `omp` that started after the server's scan and holds `files` open,
+/// killed when dropped.
+struct Owner(Child);
+
+impl Owner {
+    fn holding(files: &[PathBuf]) -> Self {
+        let script: String = (3..)
+            .zip(files)
+            .map(|(fd, _)| format!("exec {fd}<\"${}\"; ", fd - 2))
+            .chain(std::iter::once("exec -a omp sleep 60".into()))
+            .collect();
+        let child = Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .arg("owner")
+            .args(files)
+            .spawn()
+            .unwrap();
+        let fds = Path::new("/proc")
+            .join(child.id().to_string())
+            .join(format!("fd/{}", 2 + files.len()));
+        let cmdline = Path::new("/proc")
+            .join(child.id().to_string())
+            .join("cmdline");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(fds.exists() && fs::read(&cmdline).unwrap_or_default().starts_with(b"omp\0")) {
+            assert!(Instant::now() < deadline, "owner never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Self(child)
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A process holding another listed transcript before the target still owns
+/// the target: the message is refused, and no agent CLI resumes it.
+#[test]
+fn a_session_its_owner_holds_second_is_not_resumed() {
+    let root = tempfile::tempdir().unwrap();
+    let home = home(root.path());
+    session(&home, "other", "another one");
+    session(&home, "target", "first question");
+    let server = server(&home, &["--allow-insert"], "0");
+    // Opened after the server's scan, so only the request-time check sees it.
+    let store = home.join(".omp/agent/sessions/work");
+    let _owner = Owner::holding(&[store.join("other.jsonl"), store.join("target.jsonl")]);
+
+    let (status, body) = post(&server, "target", "hello");
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(get(&server, "/v1/deliveries").1["deliveries"], json!([]));
+    let (_, transcript) = get(&server, "/v1/sessions/target/transcript");
+    assert_eq!(texts(&transcript), ["first question"]);
+}
+
 #[test]
 fn allow_insert_is_refused_under_read_only_and_without_a_token() {
     let root = tempfile::tempdir().unwrap();
