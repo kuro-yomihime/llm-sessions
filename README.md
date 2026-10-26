@@ -290,8 +290,9 @@ curl -H "Authorization: Bearer $LLMS_TOKEN" 'http://host:8787/v1/sessions?q=live
 - Read-only by default: no writes, no resume. `--allow-insert` adds the
   one write above — a message handed to the session's own agent CLI, with
   the TUI's rules (one writer per conversation; subagents refused) checked
-  against `/proc` at request time. It needs `--token` and is refused under
-  `--read-only`.
+  against `/proc` at request time: a session an agent opened since the last
+  scan is not resumed, and neither is one when `/proc` cannot show who holds
+  it (`409`). It needs `--token` and is refused under `--read-only`.
 - A delivery turns `delivered` only after the server has rescanned, so the
   transcript read next contains the agent's answer. A second message to a
   session whose delivery is still pending gets `409`.
