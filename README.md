@@ -224,7 +224,11 @@ initializer's valid identity. Surrounding whitespace is accepted; extra
 non-whitespace content makes a marker malformed, which `--init` reports and
 leaves alone. `--init --repair` replaces only a malformed marker: it never
 overwrites a valid identity, even one a concurrent initializer publishes
-mid-run, and takes no lock, so a killed run leaves nothing behind.
+mid-run. Repairs and `--force` serialize on `origin-id.lock` beside the
+marker; one killed outright leaves that lock behind, and the next repair names
+it for removal. Should another writer fill the marker while a repair holds a
+valid identity aside, that identity is kept as `origin-id.init.*.conflict` and
+the repair fails rather than report a mismatched identity.
 
 Use `show <id> --origin <uuid> --source <agent>` if IDs collide.
 

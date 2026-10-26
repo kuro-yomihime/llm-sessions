@@ -47,17 +47,27 @@ exit 0
 ///
 /// Only `force` ever clobbers. A concurrent initializer (the peer's own newer
 /// binary, say) may win at any moment, even after this script's last read,
-/// and whoever's file persisted is authoritative. Repair therefore takes no
-/// lock: it renames the marker aside, and publishes its own identity with a
+/// and whoever's file persisted is authoritative. Plain initializers only
+/// ever fill a vacant name, so the one writer that can turn a malformed
+/// marker valid behind a repair's back is another repair (or a force):
+/// repair and force therefore serialize on a `mkdir` lock and repair
+/// rereads the marker once it holds it, so a repair never displaces an
+/// identity a concurrent repair has already published and reported. It
+/// renames the marker aside and publishes its own identity with a
 /// no-clobber `ln` only when what it moved is still malformed; a valid
-/// identity published since the read is linked back instead. A run that
-/// finds the name vacant after it saw a marker there never fills it: the
-/// vacancy is a concurrent repair's, so it waits it out, linking back any
-/// valid identity found aside. The exit trap restores on a catchable signal;
-/// a run killed outright is cleaned up by the next one, which links back any
-/// valid identity left aside, drops the rest, and fills a vacancy left behind
-/// after a few seconds, so no state goes stale and no displaced identity is
-/// lost.
+/// identity found aside is linked back. A run that finds the name vacant
+/// after it saw a marker there never fills it: the vacancy is a concurrent
+/// repair's, so it waits it out, linking back any valid identity found
+/// aside. A displaced valid identity is never deleted while the marker
+/// holds a different one: should another writer fill the vacancy first,
+/// the displaced identity is kept as `origin-id.init.*.conflict` and a
+/// repair reports the conflict and fails instead of claiming success. The
+/// exit trap restores and unlocks on a catchable signal; a run killed
+/// outright is cleaned up by the next one, which links back any valid
+/// identity left aside, drops the rest, and fills a vacancy left behind
+/// after a few seconds — except that a repair lock left behind is never
+/// broken by guesswork: the next repair names it for the operator to
+/// remove.
 const INIT_ORIGIN_SCRIPT: &str = r#"state="${XDG_STATE_HOME:-$HOME/.local/state}"
 dir="$state/llm-sessions"
 marker="$dir/origin-id"
@@ -77,18 +87,37 @@ valid() {
     [ ${#hex} -eq 32 ] || return 1
     case "$hex" in *[!0-9a-f]*) return 1 ;; esac
 }
+lower() { printf '%s' "$1" | tr 'ABCDEF' 'abcdef'; }
+# Drop an identity moved aside once the marker holds that same identity;
+# keep a different valid one beside it rather than discard an identity
+# someone may already have enrolled.
+settle() {
+    displaced=$(lower "$origin")
+    read_origin
+    if valid "$origin" && [ "$(lower "$origin")" = "$displaced" ]; then
+        rm -f "$1"
+        return 0
+    fi
+    kept="${1%.old}.conflict"
+    mv "$1" "$kept" 2>/dev/null || kept=$1
+    echo "origin init: $marker holds ${origin:-nothing}, but identity $displaced was displaced meanwhile; kept it in $kept. Verify which identity the peer is enrolled under before removing either." >&2
+    return 1
+}
 # Link back any valid identity a repair moved aside (no-clobber, so racing
 # its live owner doing the same is harmless) and drop it once the marker
-# holds a valid identity; drop a malformed one. This also sweeps up after a
+# holds that identity; drop a malformed one. This also sweeps up after a
 # repair killed outright.
 sweep() {
     for stale in "$marker".init.*.old; do
         [ -f "$stale" ] || continue
         read_origin "$stale"
         if valid "$origin"; then
-            ln "$stale" "$marker" 2>/dev/null
+            ln "$stale" "$marker" 2>/dev/null || :
             read_origin
             valid "$origin" || continue
+            read_origin "$stale"
+            settle "$stale" || :
+            continue
         fi
         rm -f "$stale"
     done
@@ -129,16 +158,37 @@ mkdir -p "$dir" || { echo "origin init: cannot create $dir" >&2; exit 1; }
 # by repair.
 tmp=$(mktemp "$marker.init.XXXXXX") || exit 1
 aside="$tmp.old"
+lock="$marker.lock"
+locked=
 restore() {
-    # A valid identity is never discarded once moved aside: link it back.
-    if [ -e "$aside" ]; then
-        read_origin "$aside"
-        if valid "$origin"; then ln "$aside" "$marker" 2>/dev/null || :; fi
+    # A valid identity is never discarded once moved aside: link it back,
+    # and if another writer has filled the name meanwhile, keep it.
+    [ -e "$aside" ] || return 0
+    read_origin "$aside"
+    if valid "$origin" && ! ln "$aside" "$marker" 2>/dev/null; then
+        settle "$aside"
+        return
     fi
     rm -f "$aside"
 }
-trap 'restore; rm -f "$tmp"' 0
+trap 'restore; rm -f "$tmp"; [ -z "$locked" ] || rmdir "$lock" 2>/dev/null' 0
 trap 'exit 1' 1 2 13 15
+# Only repair and force replace an existing marker; serialize them so no
+# repair moves aside what another has just published.
+if [ "$mode" != create ]; then
+    # A repair holds the lock for milliseconds: poll in tenths of a second
+    # (whole seconds where `sleep` takes no fraction), for about ten seconds.
+    tries=0
+    until mkdir "$lock" 2>/dev/null; do
+        tries=$((tries + 1))
+        if [ $tries -gt 100 ]; then
+            echo "origin init: another repair holds $lock; remove it if no \`hosts refresh --init\` is running on this peer" >&2
+            exit 1
+        fi
+        sleep 0.1 2>/dev/null || { sleep 1; tries=$((tries + 9)); }
+    done
+    locked=yes
+fi
 if ! printf '%s\n' "$uuid" > "$tmp"; then
     echo "origin init: cannot write $tmp" >&2
     exit 1
@@ -158,7 +208,7 @@ else
     elif [ "$mode" = repair ] && ! valid "$origin" && mv "$marker" "$aside" 2>/dev/null; then
         read_origin "$aside"
         valid "$origin" || own=yes
-        restore
+        restore || exit 1
     fi
     sweep
     if [ -n "$own" ] && [ -z "$found" ]; then
@@ -973,6 +1023,165 @@ fi
             format!("origin:{winner}")
         );
         assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+    }
+
+    fn reported_origin(output: &[u8]) -> String {
+        String::from_utf8_lossy(output)
+            .lines()
+            .find_map(|line| line.strip_prefix("origin:"))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// The schedule the review reproduced: repair A has judged the marker
+    /// malformed when repair B replaces it and reports its identity; A's
+    /// move then follows, and a create-initializer fills the vacancy A
+    /// leaves. B's reported identity must not be lost behind everyone's
+    /// back: every run reports what persisted.
+    #[test]
+    fn a_stale_repair_never_displaces_an_identity_a_concurrent_repair_reported() {
+        let filler = "00000000-0000-4000-8000-0000000000cc";
+        let peer = tempfile::tempdir().unwrap();
+        let host = ssh_host("worker", None);
+        let dir = peer.path().join(".local/state/llm-sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("origin-id"), "not a uuid\n").unwrap();
+        let out = peer.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        // Right before A's move, B runs to completion if it can; right
+        // before A's first publication, a create-initializer that saw the
+        // name vacant fills it.
+        let shims = r#"moved= filled=
+mv() {
+    if [ -z "$moved" ]; then
+        moved=yes
+        ( sh -c "$B_SCRIPT" > "$OUT/b" 2>&1; echo $? > "$OUT/b.status" ) &
+        i=0
+        while [ ! -e "$OUT/b.status" ] && [ $i -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+    fi
+    command mv "$@"
+}
+ln() {
+    if [ -z "$filled" ]; then
+        filled=yes
+        printf '%s\n' "$FILLER" > "$OUT/filler"
+        command ln "$OUT/filler" "$marker" 2>/dev/null
+    fi
+    command ln "$@"
+}"#;
+        let a = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("{shims}\n{}", host.init_script(OriginInit::Repair)),
+            ])
+            .env("HOME", peer.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("OUT", &out)
+            .env("FILLER", filler)
+            .env("B_SCRIPT", host.init_script(OriginInit::Repair))
+            .env_remove("XDG_STATE_HOME")
+            .output()
+            .unwrap();
+        // A's output pipe stays open until B's subshell is done.
+        let b_status = std::fs::read_to_string(out.join("b.status")).unwrap();
+        let b = std::fs::read(out.join("b")).unwrap();
+        let persisted = crate::federation::read_origin(peer.path()).unwrap();
+        assert!(a.status.success(), "{a:?}");
+        assert_eq!(b_status.trim(), "0", "{}", String::from_utf8_lossy(&b));
+        assert_eq!(reported_origin(&a.stdout), persisted, "{a:?}");
+        assert_eq!(
+            reported_origin(&b),
+            persisted,
+            "B reported an identity that did not persist: {}",
+            String::from_utf8_lossy(&b)
+        );
+        assert_eq!(persisted, filler);
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+    }
+
+    /// Should a writer outside the protocol fill the name while a repair
+    /// holds a valid identity aside, that identity is kept, not deleted,
+    /// and the repair fails naming the conflict instead of claiming success.
+    #[test]
+    fn a_repair_keeps_a_displaced_identity_it_cannot_link_back() {
+        let displaced = "00000000-0000-4000-8000-0000000000aa";
+        let filler = "00000000-0000-4000-8000-0000000000cc";
+        let peer = tempfile::tempdir().unwrap();
+        let host = ssh_host("worker", None);
+        let dir = peer.path().join(".local/state/llm-sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("origin-id"), "not a uuid\n").unwrap();
+        let shims = format!(
+            "moved= filled=\nmv() {{ if [ -z \"$moved\" ]; then moved=yes; printf '%s\\n' '{displaced}' > \"$marker\"; fi; command mv \"$@\"; }}\nln() {{ if [ -z \"$filled\" ]; then filled=yes; printf '%s\\n' '{filler}' > \"$marker\"; fi; command ln \"$@\"; }}"
+        );
+        let output = shimmed_init(&host, OriginInit::Repair, peer.path(), &shims);
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(displaced), "{stderr}");
+        assert!(stderr.contains(".conflict"), "{stderr}");
+        assert!(reported_origin(&output.stdout).is_empty(), "{output:?}");
+        assert_eq!(crate::federation::read_origin(peer.path()).unwrap(), filler);
+        let kept = leftovers(&dir);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].to_string_lossy().ends_with(".conflict"), "{kept:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(&kept[0])).unwrap(),
+            format!("{displaced}\n")
+        );
+    }
+
+    /// An orphaned identity left aside by a run killed outright is linked
+    /// back when the name is vacant, dropped when the marker holds that same
+    /// identity, and kept when the marker holds a different one.
+    #[test]
+    fn sweep_keeps_an_orphaned_identity_that_differs_from_the_marker() {
+        let marker_id = "00000000-0000-4000-8000-0000000000aa";
+        let orphan = "00000000-0000-4000-8000-0000000000bb";
+        let peer = tempfile::tempdir().unwrap();
+        let host = ssh_host("worker", None);
+        let dir = peer.path().join(".local/state/llm-sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("origin-id"), format!("{marker_id}\n")).unwrap();
+        std::fs::write(dir.join("origin-id.init.AAAAAA.old"), format!("{orphan}\n")).unwrap();
+        std::fs::write(
+            dir.join("origin-id.init.BBBBBB.old"),
+            format!("{marker_id}\n"),
+        )
+        .unwrap();
+        let output = init_output(&host, OriginInit::Create, peer.path());
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(reported_origin(&output.stdout), marker_id);
+        assert!(String::from_utf8_lossy(&output.stderr).contains(orphan));
+        assert_eq!(
+            leftovers(&dir),
+            vec![std::ffi::OsString::from("origin-id.init.AAAAAA.conflict")]
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("origin-id.init.AAAAAA.conflict")).unwrap(),
+            format!("{orphan}\n")
+        );
+    }
+
+    /// A repair lock left by a run killed outright is never broken by
+    /// guesswork: the next repair waits, then fails naming it.
+    #[test]
+    fn a_leftover_repair_lock_is_reported_not_broken() {
+        let peer = tempfile::tempdir().unwrap();
+        let host = ssh_host("worker", None);
+        let dir = peer.path().join(".local/state/llm-sessions");
+        std::fs::create_dir_all(dir.join("origin-id.lock")).unwrap();
+        std::fs::write(dir.join("origin-id"), "not a uuid\n").unwrap();
+        let output = init_output(&host, OriginInit::Repair, peer.path());
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("origin-id.lock"),
+            "{output:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("origin-id")).unwrap(),
+            "not a uuid\n"
+        );
+        assert!(dir.join("origin-id.lock").is_dir());
     }
 
     /// A repair killed right after moving the marker aside leaves nothing
