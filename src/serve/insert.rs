@@ -298,14 +298,16 @@ async fn post_message(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "message is empty"));
     }
     let session = resolve(&app, &id, origin.as_deref(), source).await?;
-    // Routing re-proves the attached process against the kernel now: the
-    // poller's pid is a scan old, and a message must never resume a
-    // session a live agent still holds.
+    // Routing re-proves ownership against the kernel now: the poller's
+    // liveness is a scan old, and a message must never resume a session a
+    // live agent opened since, nor one whose owners cannot be seen.
     let worker = app.clone();
     let target = session.clone();
     let command = tokio::task::spawn_blocking(move || {
         let mut fleet = Fleet::default();
         fleet.refresh();
+        let scan = worker.snapshot.borrow().clone();
+        let target = insert::reattribute(&target, &scan.sessions, &fleet);
         let source = crate::source::find(&worker.adapters, target.source);
         insert::route(&target, source, &fleet, &message)
     })
@@ -315,7 +317,9 @@ async fn post_message(
         let status = match refusal {
             Refusal::Remote | Refusal::Subagent => StatusCode::BAD_REQUEST,
             Refusal::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
-            Refusal::Gone { .. } | Refusal::Unreachable { .. } => StatusCode::CONFLICT,
+            Refusal::Gone { .. } | Refusal::Unknown | Refusal::Unreachable { .. } => {
+                StatusCode::CONFLICT
+            }
         };
         ApiError::new(status, refusal.to_string())
     })?;
@@ -410,8 +414,20 @@ mod tests {
         let mut child = row("child");
         child.subagent = true;
         child.parent = Some("live-1".into());
+        harness_with(
+            script,
+            allow,
+            vec![live, row("idle-2"), row("idle-3"), child],
+        )
+    }
+
+    fn harness_with(
+        script: Option<&'static str>,
+        allow: bool,
+        sessions: Vec<SessionSummary>,
+    ) -> (Arc<App>, Option<Arc<Deliveries>>) {
         let snapshot = Snapshot {
-            sessions: vec![live, row("idle-2"), row("idle-3"), child],
+            sessions,
             ..Snapshot::default()
         };
         // Senders dropped: handlers only `borrow` the last value.
@@ -539,6 +555,50 @@ mod tests {
         let (status, body) = post(&app, "idle-2", "hello").await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
         assert_eq!(body["error"], "insert mode does not support codex yet");
+    }
+
+    /// A row idle at the last poll whose session an agent opened since is
+    /// refused, not resumed: the request reattributes it against the
+    /// kernel instead of trusting the poller's liveness.
+    #[tokio::test]
+    async fn a_session_opened_after_the_poll_is_not_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("opened-4.jsonl");
+        std::fs::write(&path, "{}\n").unwrap();
+        let mut idle = row("opened-4");
+        idle.locator = Locator::File { path: path.clone() };
+        let (app, deliveries) = harness_with(Some("exit 0"), true, vec![idle]);
+
+        // After that poll, a `codex` opens the transcript and keeps it.
+        let mut owner = std::process::Command::new("bash")
+            .args(["-c", r#"exec 3<"$1"; exec -a codex sleep 30"#, "bash"])
+            .arg(&path)
+            .spawn()
+            .unwrap();
+        let pid = owner.id();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(std::fs::read(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|argv| argv.starts_with(b"codex\0"))
+            && std::fs::read_link(format!("/proc/{pid}/fd/3")).is_ok_and(|held| held == path))
+        {
+            assert!(Instant::now() < deadline, "the owner never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let (status, body) = post(&app, "opened-4", "hello").await;
+        let _ = owner.kill();
+        let _ = owner.wait();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["error"],
+            format!("session is open in pid {pid}, which cannot take a message from here")
+        );
+        assert!(
+            deliveries.unwrap().list().is_empty(),
+            "no agent CLI was started"
+        );
     }
 
     #[tokio::test]

@@ -41,6 +41,9 @@ pub enum Refusal {
     /// A process held (or may have held) the session, but has exited since
     /// the scan: the row is stale.
     Gone { pid: u32, held: &'static str },
+    /// Nothing proves the session free: the process table, or the open
+    /// descriptors of some process of its agent, could not be read.
+    Unknown,
     /// A process holds (or may hold) the session and no command can hand it
     /// a message. `pane` is whether that process sits in a tmux pane.
     Unreachable {
@@ -59,6 +62,9 @@ impl fmt::Display for Refusal {
             }
             Self::Unsupported(source) => write!(f, "insert mode does not support {source} yet"),
             Self::Gone { pid, held } => write!(f, "session {held} in pid {pid}, which is gone"),
+            Self::Unknown => f.write_str(
+                "cannot tell whether a running agent holds the session, so it is not resumed",
+            ),
             Self::Unreachable { pid, held, .. } => write!(
                 f,
                 "session {held} in pid {pid}, which cannot take a message from here"
@@ -72,11 +78,15 @@ impl fmt::Display for Refusal {
 /// One writer per conversation: with any process attached — exact or
 /// inferred, since an inferred owner may well hold it in memory — the
 /// message must go through that process or not at all. Resuming is for
-/// sessions nothing is running. `fleet` is consulted for the attached
-/// process; a pid it no longer knows is a stale row, not a free session.
+/// sessions nothing is running, and only when `fleet` could see every
+/// process that might be. `fleet` is consulted for the attached process; a
+/// pid it no longer knows is a stale row, not a free session.
 /// An attached process with no programmatic route can still be typed to
 /// when it is OMP in a tmux pane, but only on the exact (open-fd) join: an
 /// inferred owner could be a different conversation entirely.
+///
+/// `session.liveness` is trusted as given: a caller whose row is older than
+/// `fleet` passes it through [`reattribute`] first.
 pub fn route(
     session: &SessionSummary,
     source: Option<&dyn Source>,
@@ -90,9 +100,14 @@ pub fn route(
         return Err(Refusal::Subagent);
     }
     let Some(pid) = session.liveness.pid() else {
-        return source
+        let command = source
             .and_then(|source| source.insert_command(&session.id, message))
-            .ok_or(Refusal::Unsupported(session.source));
+            .ok_or(Refusal::Unsupported(session.source))?;
+        return if fleet.owners_known(session.source) {
+            Ok(command)
+        } else {
+            Err(Refusal::Unknown)
+        };
     };
     let held = if matches!(session.liveness, Liveness::Live { .. }) {
         "is open"
@@ -135,6 +150,45 @@ pub fn local_command(
         };
         format!("{refusal}{hint}")
     })
+}
+
+/// `session` as `fleet` attributes it now, rather than as the scan that
+/// listed it did: a process may have opened the session since, and resuming
+/// it then would fork the conversation behind that process's back.
+///
+/// Only ever a stronger claim: a process the scan attached and `fleet` no
+/// longer backs leaves the row as the scan had it, which [`route`] refuses
+/// as stale rather than taking for a free session.
+///
+/// `scan` is the listing the row came from. Attribution needs all of it: an
+/// inferred owner claims the newest session in its workspace, and a parent
+/// is running while a subagent of it is. A remote row is returned as is;
+/// `fleet` knows nothing about another machine.
+pub fn reattribute(
+    session: &SessionSummary,
+    scan: &[SessionSummary],
+    fleet: &Fleet,
+) -> SessionSummary {
+    if !session.is_local() {
+        return session.clone();
+    }
+    let key = session.identity();
+    let mut rows: Vec<SessionSummary> = scan
+        .iter()
+        .filter(|row| row.is_local() && row.identity() != key)
+        .cloned()
+        .chain(std::iter::once(session.clone()))
+        .collect();
+    // Every claim is recomputed: a stale one would leak into a parent.
+    for row in &mut rows {
+        row.liveness = Liveness::default();
+    }
+    fleet.attribute(&mut rows, time::OffsetDateTime::now_utc());
+    let mut current = rows.pop().expect("the target was pushed last");
+    if !current.liveness.is_running() && session.liveness.is_running() {
+        current.liveness = session.liveness;
+    }
+    current
 }
 
 /// Where the agent CLI runs: the agent resolves some sessions relative to
@@ -484,10 +538,18 @@ mod tests {
         )
     }
 
-    /// A fleet of one `opencode` client, pid 70, with no server to reach.
-    fn fleet_with_client(dir: &std::path::Path) -> Fleet {
+    /// A fleet of one `opencode` client, pid 70, with no server to reach,
+    /// holding the transcripts `open` — or, for `None`, with descriptors
+    /// nobody can read.
+    fn fleet_with_client(dir: &std::path::Path, open: Option<&[&str]>) -> Fleet {
         let pid_dir = dir.join("70");
-        std::fs::create_dir_all(pid_dir.join("fd")).unwrap();
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        if let Some(open) = open {
+            std::fs::create_dir(pid_dir.join("fd")).unwrap();
+            for (fd, path) in (3..).zip(open) {
+                std::os::unix::fs::symlink(path, pid_dir.join(format!("fd/{fd}"))).unwrap();
+            }
+        }
         std::fs::write(pid_dir.join("cmdline"), b"/usr/bin/opencode\0").unwrap();
         std::fs::write(
             pid_dir.join("stat"),
@@ -503,7 +565,7 @@ mod tests {
     #[test]
     fn an_idle_session_is_resumed_and_attached_ones_go_through_their_process() {
         let dir = tempfile::tempdir().unwrap();
-        let fleet = fleet_with_client(dir.path());
+        let fleet = fleet_with_client(dir.path(), Some(&[]));
         let idle = session("s1");
         assert_eq!(
             route(&idle, Some(&Agent), &fleet, "hi"),
@@ -534,6 +596,72 @@ mod tests {
             refusal.to_string(),
             "session is open in pid 71, which is gone"
         );
+    }
+
+    /// A row idle at its scan whose session a process opened since is routed
+    /// as the fleet sees it now — through that process, never resumed — and
+    /// so is the parent of a subagent that process is writing.
+    #[test]
+    fn a_session_opened_since_its_scan_is_not_resumed() {
+        let idle = session("s1");
+        let parent = session("p1");
+        let mut child = session("c1");
+        child.subagent = true;
+        child.parent = Some("p1".into());
+        let scan = [idle.clone(), parent.clone(), child, session("other")];
+        let opened = Err(Refusal::Unreachable {
+            pid: 70,
+            held: "is open",
+            pane: false,
+        });
+        for (target, holds) in [(&idle, "/store/s1.jsonl"), (&parent, "/store/c1.jsonl")] {
+            let dir = tempfile::tempdir().unwrap();
+            let fleet = fleet_with_client(dir.path(), Some(&[holds]));
+            // The scan said nobody held it; trusted as is, it would resume.
+            assert!(route(target, Some(&Agent), &fleet, "hi").is_ok());
+            let now = reattribute(target, &scan, &fleet);
+            assert_eq!(now.liveness, Liveness::Live { pid: 70 }, "{}", target.id);
+            assert_eq!(route(&now, Some(&Agent), &fleet, "hi"), opened);
+
+            // A claim the scan made and the fleet no longer backs stays, so
+            // the row is refused as stale rather than resumed.
+            let mut released = session("other");
+            released.liveness = Liveness::Live { pid: 71 };
+            let now = reattribute(&released, &scan, &fleet);
+            assert_eq!(now.liveness, Liveness::Live { pid: 71 });
+            assert_eq!(
+                route(&now, Some(&Agent), &fleet, "hi"),
+                Err(Refusal::Gone {
+                    pid: 71,
+                    held: "is open"
+                })
+            );
+        }
+    }
+
+    /// Resuming needs proof that nothing holds the session; a process table
+    /// or an agent's descriptors that cannot be read are no proof.
+    #[test]
+    fn an_idle_session_is_not_resumed_when_ownership_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut blind = Fleet::default();
+        blind.refresh_from(&Proc::at(dir.path().join("no-proc")));
+        assert_eq!(
+            route(&session("s1"), Some(&Agent), &blind, "hi"),
+            Err(Refusal::Unknown)
+        );
+
+        let unreadable = fleet_with_client(dir.path(), None);
+        let refusal = route(&session("s1"), Some(&Agent), &unreadable, "hi").unwrap_err();
+        assert_eq!(refusal, Refusal::Unknown);
+        assert_eq!(
+            refusal.to_string(),
+            "cannot tell whether a running agent holds the session, so it is not resumed"
+        );
+        // Another agent's process cannot hold this agent's session.
+        let mut other = session("s1");
+        other.source = SourceId::Omp;
+        assert!(route(&other, Some(&Agent), &unreadable, "hi").is_ok());
     }
 
     #[test]

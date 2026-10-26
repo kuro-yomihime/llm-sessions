@@ -72,6 +72,10 @@ pub struct Process {
     pub servers: Vec<u16>,
     /// Session transcripts this process currently holds open.
     pub open_sessions: Vec<PathBuf>,
+    /// Whether its descriptors could be read at all: `false` means
+    /// `open_sessions` is empty because nobody could look, not because it
+    /// holds nothing.
+    pub descriptors_known: bool,
     pub pane: Option<Pane>,
     pub activity: Activity,
     /// CPU clock ticks consumed so far, for the next delta.
@@ -86,6 +90,9 @@ pub struct Fleet {
     /// real interval rather than a blocking double-read every refresh.
     previous: HashMap<u32, u64>,
     sampled_at: Option<Instant>,
+    /// The last refresh could not list processes at all, so this fleet's
+    /// silence about a session proves nothing.
+    blind: bool,
 }
 
 impl Fleet {
@@ -125,12 +132,22 @@ impl Fleet {
             .collect();
         // Unknown process inventory cannot support a live claim; fall back
         // to recency rather than treating an unreadable tree as process facts.
-        for pid in proc.pids().unwrap_or_default() {
+        // The fleet remembers it was blind, for callers that must not act on
+        // "nobody holds this session" without proof.
+        let pids = proc.pids();
+        let blind = pids.is_err();
+        for pid in pids.unwrap_or_default() {
             let Some(agent) = agent_of(proc, pid) else {
                 continue;
             };
-            let descriptors: Vec<PathBuf> = proc
-                .descriptors(pid)
+            let descriptors = match proc.descriptors(pid) {
+                Ok(descriptors) => Some(descriptors),
+                // It exited since the listing: nothing to hold anything.
+                Err(_) if proc.exists(pid) == Ok(false) => continue,
+                Err(_) => None,
+            };
+            let descriptors_known = descriptors.is_some();
+            let descriptors: Vec<PathBuf> = descriptors
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|(_, target)| target)
@@ -153,6 +170,7 @@ impl Fleet {
                 cwd: proc.cwd(pid),
                 servers: servers_of(&descriptors, &tcp, &listening),
                 open_sessions: open_files(descriptors),
+                descriptors_known,
                 pane: pane_for(proc, pid, &pane_by_pid).cloned(),
                 activity,
                 ticks,
@@ -162,6 +180,7 @@ impl Fleet {
         self.previous = processes.iter().map(|p| (p.pid, p.ticks)).collect();
         self.sampled_at = Some(Instant::now());
         self.processes = processes;
+        self.blind = blind;
     }
 
     pub fn processes(&self) -> &[Process] {
@@ -174,6 +193,18 @@ impl Fleet {
 
     pub fn is_empty(&self) -> bool {
         self.processes.is_empty()
+    }
+
+    /// Whether this fleet can vouch that no process of `agent` holds a
+    /// session it did not attribute: its last refresh listed every process
+    /// and read the descriptors of each `agent` process. A fleet never
+    /// refreshed knows of no process and vouches for that.
+    pub fn owners_known(&self, agent: SourceId) -> bool {
+        !self.blind
+            && self
+                .processes
+                .iter()
+                .all(|process| process.agent != agent || process.descriptors_known)
     }
 
     /// Assign a [`Liveness`] to every session.
@@ -301,6 +332,7 @@ impl Process {
             cwd: None,
             servers: Vec::new(),
             open_sessions: Vec::new(),
+            descriptors_known: true,
             pane,
             activity: Activity::default(),
             ticks: 0,
@@ -315,6 +347,7 @@ impl Fleet {
             processes,
             previous: HashMap::new(),
             sampled_at: None,
+            blind: false,
         }
     }
 }
@@ -471,6 +504,7 @@ mod tests {
             cwd: Some(PathBuf::from(cwd)),
             servers: Vec::new(),
             open_sessions: open.iter().map(PathBuf::from).collect(),
+            descriptors_known: true,
             pane: None,
             activity: Activity::Unknown,
             ticks: 0,
