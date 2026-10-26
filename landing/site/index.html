@@ -334,20 +334,45 @@
       else a.removeAttribute('aria-current');
     }
   };
-  const io = new IntersectionObserver(entries => {
-    for (const e of entries) if (e.isIntersecting) focus(e.target);
-  }, { rootMargin: '-45% 0px -50% 0px' });
-  panes.forEach(p => io.observe(p));
+  // Derive the focused pane from the viewport, never from earlier scrolling
+  // history (e.g. g back to the hero). While a key-driven smooth scroll is in
+  // flight, the pane it heads for counts as current, so g then j enters the
+  // first pane even before the scroll finishes.
+  const atBottom = () => scrollY + innerHeight >= document.documentElement.scrollHeight - 2;
+  const inView = () => {
+    if (atBottom()) return panes.length - 1;
+    const line = innerHeight * 0.5;
+    let cur = -1;
+    panes.forEach((p, i) => { if (p.getBoundingClientRect().top <= line) cur = i; });
+    return cur;
+  };
+  let target = null;
+  const current = () => target ?? inView();
+  let queued = false;
+  let settle;
+  const sync = () => { queued = false; focus(panes[inView()]); };
+  addEventListener('scroll', () => {
+    if (!queued) { queued = true; requestAnimationFrame(sync); }
+    clearTimeout(settle);
+    settle = setTimeout(() => { target = null; sync(); }, 150);
+  }, { passive: true });
+  addEventListener('resize', sync);
+  sync();
 
   const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const go = el => el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+  const behavior = reduce ? 'auto' : 'smooth';
+  const go = i => {
+    target = i;
+    if (i < 0) scrollTo({ top: 0, behavior });
+    else panes[i].scrollIntoView({ behavior, block: 'start' });
+  };
   addEventListener('keydown', e => {
     if (e.ctrlKey || e.metaKey || e.altKey || e.target.closest('input, textarea, [contenteditable]')) return;
-    const cur = panes.findIndex(p => p.classList.contains('is-focused'));
-    if (e.key === 'j') go(panes[Math.min(cur + 1, panes.length - 1)]);
-    else if (e.key === 'k') cur > 0 ? go(panes[cur - 1]) : scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
-    else if (e.key === 'g') scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
-    else if (e.key === 'G') go(panes[panes.length - 1]);
+    const cur = current();
+    if (e.key === 'j') go(Math.min(cur + 1, panes.length - 1));
+    else if (e.key === 'k') go(Math.max(cur - 1, -1));
+    else if (e.key === 'g') go(-1);
+    else if (e.key === 'G') go(panes.length - 1);
   });
 })();
 </script>
