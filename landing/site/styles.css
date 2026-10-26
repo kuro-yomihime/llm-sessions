@@ -378,6 +378,12 @@ tbody tr:hover > * { background: color-mix(in srgb, var(--sel) 35%, transparent)
 }
 .limits strong { font-family: var(--mono); font-size: 0.9375rem; color: var(--fg); }
 
+/* apps */
+.apps-points { grid-template-columns: minmax(0, 1fr); margin: 0 0 1.5em; }
+.phones { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(16px, 2vw, 24px); max-width: 30rem; }
+#apps .cmd { margin-bottom: 1em; }
+#apps .cmd pre { font-size: 0.875rem; }
+
 /* close */
 .close { margin: var(--gap-section) 0; padding-top: 8px; }
 .close h2 {

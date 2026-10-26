@@ -43,6 +43,7 @@ It answers one question: what happened in this project? Browse workspaces → se
 - [GitHub mirror](https://github.com/wykwit/llm-sessions): mirror of the GitLab repository
 - [crates.io](https://crates.io/crates/llm-sessions): the `llm-sessions` crate, installed with `cargo install llm-sessions`
 - [AUR package](https://aur.archlinux.org/packages/llm-sessions): Arch Linux package `llm-sessions`
+- [llm-sessions voice](https://gitlab.com/wykwit/llm-sessions-app): read-only Android and Linux desktop voice client that answers questions about the fleet through the `serve` API
 
 ## Optional
 

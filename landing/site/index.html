@@ -64,6 +64,7 @@
       <li><a href="#features">features</a></li>
       <li><a href="#sources">sources</a></li>
       <li><a href="#screenshots">screenshots</a></li>
+      <li><a href="#apps">apps</a></li>
       <li><a href="#limits">limits</a></li>
     </ol>
   </nav>
@@ -270,6 +271,36 @@
       <a href="/assets/screenshots/help.png"><img src="/assets/screenshots/help.png" width="1636" height="1034" loading="lazy" decoding="async" alt="Help overlay listing every key binding"></a>
       <figcaption><strong>Help.</strong> <kbd>?</kbd> lists every key.</figcaption>
     </figure>
+  </div>
+</section>
+
+<section class="pane" id="apps" aria-labelledby="apps-title">
+  <h2 class="pane-title" id="apps-title">apps · voice</h2>
+  <div class="split">
+    <div class="prose">
+      <p><a href="https://gitlab.com/wykwit/llm-sessions-app">llm-sessions voice</a> asks about your coding-agent fleet out loud. A model answers by calling the <code>llm-sessions serve</code> API as tools and speaks the result back: which sessions are live, what one is doing, what a project cost today.</p>
+      <ul class="limits apps-points">
+        <li><strong>Android and desktop.</strong> An Android app plus a Linux desktop CLI (typed questions, mic, or global push-to-talk) over the same JVM core.</li>
+        <li><strong>Read-only.</strong> It reports on your agents; it does not control them.</li>
+        <li><strong>Your own models.</strong> Any OpenAI-compatible provider: OpenAI, OpenRouter, Groq, Ollama, LM Studio, llama.cpp, vLLM, and more. A Gemini key is only needed when something runs on Gemini.</li>
+        <li><strong>Hands-free.</strong> Barge-in, runs with the screen off, and can follow sessions to speak their status changes.</li>
+      </ul>
+      <div class="cmd" data-cmd>
+        <pre><code><span class="prompt" aria-hidden="true">$ </span>LLMS_TOKEN=&lt;token&gt; llm-sessions serve --bind 0.0.0.0:8787</code></pre>
+        <button class="copy" type="button" data-copy="LLMS_TOKEN=&lt;token&gt; llm-sessions serve --bind 0.0.0.0:8787" hidden>copy</button>
+      </div>
+      <p>Needs llm-sessions v0.4.0+ running <code>serve</code>. Android 8.0+.</p>
+    </div>
+    <div class="phones">
+      <figure class="shot">
+        <a href="/assets/apps/voice.png"><img src="/assets/apps/voice.png" width="540" height="1170" loading="lazy" decoding="async" alt="The llm-sessions voice Android app listening, ready to answer a question about the agent fleet"></a>
+        <figcaption><strong>Voice.</strong> Listening.</figcaption>
+      </figure>
+      <figure class="shot">
+        <a href="/assets/apps/provider.png"><img src="/assets/apps/provider.png" width="540" height="1170" loading="lazy" decoding="async" alt="Adding a custom OpenAI-compatible inference provider in the app, with a passing connection test"></a>
+        <figcaption><strong>Providers.</strong> Adding a custom one.</figcaption>
+      </figure>
+    </div>
   </div>
 </section>
 
