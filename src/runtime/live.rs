@@ -210,11 +210,19 @@ impl Fleet {
     /// Every process holding `path` open, by exact descriptor. Unlike
     /// [`Self::attribute`], which credits each process with one session for
     /// display, this sees every transcript a process holds — what a writer
-    /// must check before assuming nobody runs a conversation.
+    /// must check before assuming nobody runs a conversation. `/proc` names
+    /// a held file by its physical path, so `path` is resolved too: a store
+    /// reached through a symlink lists its transcripts by another name.
     pub fn holders<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = u32> + 'a {
+        let physical = fs::canonicalize(path).ok();
         self.processes
             .iter()
-            .filter(move |process| process.open_sessions.iter().any(|open| open == path))
+            .filter(move |process| {
+                process
+                    .open_sessions
+                    .iter()
+                    .any(|open| open == path || physical.as_deref() == Some(open.as_path()))
+            })
             .map(|process| process.pid)
     }
 

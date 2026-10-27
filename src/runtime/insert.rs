@@ -170,7 +170,10 @@ pub fn local_command(
 /// another listed transcript first would leave this one looking free. Every
 /// exact holder is therefore checked on its own: a process with the
 /// session's file, or a subagent transcript under it, open makes the row
-/// `Live` in that process whatever attribution chose.
+/// running in that process whatever attribution chose. Running, not `Live`:
+/// that process may be writing the other conversation it holds, the one
+/// attribution credited it with, so its hold refuses a resume but is no
+/// proof its pane would type into this session.
 pub fn reattribute<'a>(
     session: &SessionSummary,
     scan: impl IntoIterator<Item = &'a SessionSummary>,
@@ -196,7 +199,7 @@ pub fn reattribute<'a>(
     if let Some(&holder) = holders.first()
         && !matches!(current.liveness, Liveness::Live { pid } if holders.contains(&pid))
     {
-        current.liveness = Liveness::Live { pid: holder };
+        current.liveness = Liveness::Probably { pid: holder };
     }
     if !current.liveness.is_running() && session.liveness.is_running() {
         current.liveness = session.liveness;
@@ -206,8 +209,7 @@ pub fn reattribute<'a>(
 
 /// The processes holding `session`'s own file open or, when none does, the
 /// processes holding a transcript of one of its subagents (at any depth)
-/// open: the conversation runs wherever any of them is written, and its own
-/// file's holder is the one that can take a message.
+/// open: the conversation runs wherever any of them is written.
 fn exact_holders(session: &SessionSummary, rows: &[SessionSummary], fleet: &Fleet) -> Vec<u32> {
     let held = |row: &SessionSummary| match &row.locator {
         Locator::File { path } => fleet.holders(path).collect(),
@@ -682,8 +684,8 @@ mod tests {
     }
 
     /// Attribution credits each process with one session; one holding
-    /// another listed transcript first still holds the target — or, for a
-    /// parent, its subagent's transcript — and the target is not resumed.
+    /// another listed transcript first may still be running the target — or,
+    /// for a parent, its subagent — and the target is not resumed.
     #[test]
     fn a_session_held_second_by_its_process_is_not_resumed() {
         let idle = session("s1");
@@ -703,16 +705,85 @@ mod tests {
             assert!(!row.liveness.is_running(), "{}", target.id);
 
             let now = reattribute(target, &scan, &fleet);
-            assert_eq!(now.liveness, Liveness::Live { pid: 70 }, "{}", target.id);
+            assert_eq!(
+                now.liveness,
+                Liveness::Probably { pid: 70 },
+                "{}",
+                target.id
+            );
             assert_eq!(
                 route(&now, Some(&Agent), &fleet, "hi"),
                 Err(Refusal::Unreachable {
                     pid: 70,
-                    held: "is open",
+                    held: "may be open",
                     pane: false
                 })
             );
         }
+    }
+
+    /// The process attribution credited with another conversation holds the
+    /// target too: enough to refuse resuming the target, no proof that its
+    /// pane types into the target rather than into the conversation it runs.
+    #[test]
+    fn a_pane_credited_with_another_session_is_never_typed_to_for_the_target() {
+        let omp = Omp::new(Path::new("/nonexistent-home"));
+        let mut other = omp_session(Liveness::Stale);
+        other.id = "other".into();
+        other.locator = Locator::File {
+            path: Path::new("/tmp/other.jsonl").into(),
+        };
+        let target = omp_session(Liveness::Stale);
+        let scan = [other.clone(), target.clone()];
+        let mut process = Process::stub(70, SourceId::Omp, Some(pane("omp")));
+        process.open_sessions = vec!["/tmp/other.jsonl".into(), "/tmp/s.jsonl".into()];
+        let fleet = Fleet::of(vec![process]);
+
+        // The conversation the process is credited with still reaches it.
+        let credited = reattribute(&other, &scan, &fleet);
+        assert_eq!(credited.liveness, Liveness::Live { pid: 70 });
+        assert!(route(&credited, Some(&omp), &fleet, "hi").is_ok());
+
+        let now = reattribute(&target, &scan, &fleet);
+        assert_eq!(now.liveness, Liveness::Probably { pid: 70 });
+        assert_eq!(
+            route(&now, Some(&omp), &fleet, "hi"),
+            Err(Refusal::Unreachable {
+                pid: 70,
+                held: "may be open",
+                pane: true
+            })
+        );
+    }
+
+    /// `/proc` names the file a descriptor holds by its physical path; a
+    /// store reached through a symlink lists the same transcript by another,
+    /// and its holder still keeps the session from being resumed.
+    #[test]
+    fn a_session_held_through_a_symlinked_store_is_not_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let physical = std::fs::canonicalize(dir.path()).unwrap().join("store");
+        std::fs::create_dir(&physical).unwrap();
+        std::fs::write(physical.join("s1.jsonl"), "{}\n").unwrap();
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&physical, &linked).unwrap();
+        let mut listed = session("s1");
+        listed.locator = Locator::File {
+            path: linked.join("s1.jsonl"),
+        };
+        let held = physical.join("s1.jsonl");
+        let fleet = fleet_with_client(&dir.path().join("proc"), Some(&[held.to_str().unwrap()]));
+
+        let now = reattribute(&listed, [&listed], &fleet);
+        assert_eq!(now.liveness, Liveness::Probably { pid: 70 });
+        assert_eq!(
+            route(&now, Some(&Agent), &fleet, "hi"),
+            Err(Refusal::Unreachable {
+                pid: 70,
+                held: "may be open",
+                pane: false
+            })
+        );
     }
 
     /// Resuming needs proof that nothing holds the session; a process table
