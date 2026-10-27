@@ -537,6 +537,14 @@ fn literal_prefix(glob: &str) -> &str {
 /// home reached through a symlink lists the paths `/proc/<pid>/fd` reports:
 /// the owner inventory and the delivery guard join on exactly those. A
 /// root that cannot be resolved lists nothing, like one that is missing.
+///
+/// The physical root is data, not a pattern: its `*`, `?`, `[` and `\` are
+/// escaped before it prefixes `find -path`, so a home named `[alice]` lists
+/// its own files rather than those of a one-letter directory. Each record
+/// also carries the file's logical path — the glob's literal prefix plus the
+/// part `find` matched below the root — because the physical path may no
+/// longer name the layout (`~/.omp` linked to `store-omp`), and a row's
+/// kind is judged by the layout.
 pub(super) fn files_script(home: &str, agent: &str, globs: &[&str]) -> String {
     let mut finds = String::new();
     for glob in globs {
@@ -547,22 +555,40 @@ pub(super) fn files_script(home: &str, agent: &str, globs: &[&str]) -> String {
         } else {
             glob[prefix.len()..].to_owned()
         };
+        let logical = if prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", printf_literal(prefix))
+        };
+        let format = format!("F\\t{agent}\\t%p\\t%T@\\t%s\\t{logical}%P\\n");
         // Writing into a `String` cannot fail.
         let _ = write!(
             finds,
             "if root=$(CDPATH= cd -P -- {} 2>/dev/null && pwd -P); then \
-             find \"$root\" -path \"${{root%/}}\"{} -type f -printf 'F\\t{agent}\\t%p\\t%T@\\t%s\\n' 2>/dev/null; fi; ",
+             pattern=$(printf '%s\\n' \"${{root%/}}\" | sed {}); \
+             find \"$root\" -path \"$pattern\"{} -type f -printf {} 2>/dev/null; fi; ",
             crate::runtime::resume::shell_quote(root.trim_end_matches('/')),
+            crate::runtime::resume::shell_quote(FIND_PATTERN_ESCAPE),
             crate::runtime::resume::shell_quote(&below),
+            crate::runtime::resume::shell_quote(&format),
         );
     }
     format!(
         "{{ {finds}}} | sort -t\"$(printf '\\t')\" -k4 -rn | head -n {REMOTE_FILES_PER_SOURCE} | \
-         while IFS=\"$(printf '\\t')\" read -r tag src path stamp size; do \
-         printf '%s\\t%s\\t%s\\t%s\\t%s\\n' \"$tag\" \"$src\" \"$path\" \"$stamp\" \"$size\"; \
+         while IFS=\"$(printf '\\t')\" read -r tag src path stamp size logical; do \
+         printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$tag\" \"$src\" \"$path\" \"$stamp\" \"$size\" \"$logical\"; \
          printf 'H\\t%s\\t' \"$path\"; \
          head -c {REMOTE_HEAD_BYTES} \"$path\" | base64 | tr -d '\\n'; printf '\\n'; done\n"
     )
+}
+
+/// `sed` script that backslash-escapes `find -path`'s pattern
+/// metacharacters, turning a physical path into a pattern matching only it.
+const FIND_PATTERN_ESCAPE: &str = r"s/[][*?\\]/\\&/g";
+
+/// `text` as literal output of `find -printf`, whose `%` and `\` are escapes.
+fn printf_literal(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('%', "%%")
 }
 
 /// One read-only listing of a remote store, base64'd so a newline in a
@@ -808,6 +834,101 @@ fi
             rows[0].liveness,
             crate::model::Liveness::Live { pid },
             "{raw}"
+        );
+    }
+
+    /// Run the production OMP listing script against `home`, as a shell-only
+    /// host would, and parse its records.
+    fn shell_listed_omp(home: &std::path::Path) -> Vec<crate::model::SessionSummary> {
+        let script = files_script(
+            home.to_str().unwrap(),
+            "omp",
+            &[
+                ".omp/agent/sessions/*/*.jsonl",
+                ".omp/agent/sessions/*/*/*.jsonl",
+            ],
+        );
+        let output = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let raw = String::from_utf8(output.stdout).unwrap();
+        super::super::parse::parse_shell_listing(&raw, "h", &std::collections::HashMap::new())
+    }
+
+    /// A parent session and one subagent transcript in its artifact
+    /// directory, under `sessions`.
+    fn omp_parent_and_child(sessions: &std::path::Path) -> (PathBuf, PathBuf) {
+        let stem = format!("2026-01-01T00-00-00-000Z_{OMP_PARENT}");
+        let parent = sessions.join(format!("w/{stem}.jsonl"));
+        let child = sessions.join(format!("w/{stem}/1-Scout.jsonl"));
+        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+        std::fs::write(&parent, "{\"type\":\"session\",\"id\":\"parent\"}\n").unwrap();
+        std::fs::write(&child, "{\"type\":\"session\",\"id\":\"child\"}\n").unwrap();
+        (parent, child)
+    }
+
+    const OMP_PARENT: &str = "01a0a4b2-d30e-77da-923c-c1ec4cbdeb61";
+
+    /// `~/.omp` linked to a store directory of another name lists physical
+    /// paths that no longer contain `/.omp/agent/sessions/`; the child is
+    /// still a subagent of its parent, so it never takes a message itself.
+    #[test]
+    fn a_relocated_omp_store_keeps_its_children_nested() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let store = base.join("store-omp");
+        let (parent, child) = omp_parent_and_child(&store.join("agent/sessions"));
+        let home = base.join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::os::unix::fs::symlink(&store, home.join(".omp")).unwrap();
+
+        let rows = shell_listed_omp(&home);
+        let find = |id: &str| {
+            rows.iter()
+                .find(|row| row.id == id)
+                .unwrap_or_else(|| panic!("{id} is listed in {rows:?}"))
+        };
+        let listed_parent = find("parent");
+        assert!(!listed_parent.subagent);
+        assert_eq!(
+            listed_parent.locator,
+            crate::model::Locator::File { path: parent }
+        );
+        let listed_child = find("child");
+        assert!(listed_child.subagent);
+        assert_eq!(listed_child.parent.as_deref(), Some(OMP_PARENT));
+        assert_eq!(
+            listed_child.locator,
+            crate::model::Locator::File { path: child }
+        );
+    }
+
+    /// A home alias resolving to a directory whose name holds `find` pattern
+    /// characters (`[alice]` alone would match a one-letter directory, not
+    /// itself) lists that directory's own store, not an empty catalog.
+    #[test]
+    fn a_home_whose_physical_path_holds_glob_characters_is_listed_literally() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let physical = base.join("[alice]*?\\");
+        let (parent, child) = omp_parent_and_child(&physical.join(".omp/agent/sessions"));
+        let home = base.join("home");
+        std::os::unix::fs::symlink(&physical, &home).unwrap();
+
+        let mut listed: Vec<_> = shell_listed_omp(&home)
+            .into_iter()
+            .map(|row| (row.locator, row.subagent))
+            .collect();
+        listed.sort_by_key(|(_, subagent)| *subagent);
+        assert_eq!(
+            listed,
+            [
+                (crate::model::Locator::File { path: parent }, false),
+                (crate::model::Locator::File { path: child }, true),
+            ]
         );
     }
 

@@ -2459,7 +2459,7 @@ mod tests {
             replies: std::sync::Mutex::new([
                 Ok(format!("home:/remote\norigin:{A}\nllm-sessions:/bin/old\n")),
                 Err("unknown command federation".into()),
-                Ok("F\tomp\t/remote/s.jsonl\t1700000000\t30\nH\t/remote/s.jsonl\teyJ0eXBlIjoic2Vzc2lvbiIsImlkIjoicyJ9\n".into()),
+                Ok("F\tomp\t/remote/s.jsonl\t1700000000\t30\ts.jsonl\nH\t/remote/s.jsonl\teyJ0eXBlIjoic2Vzc2lvbiIsImlkIjoicyJ9\n".into()),
             ].into_iter().collect()),
             ..transport::Scripted::default()
         });
@@ -2582,7 +2582,7 @@ mod tests {
                 [
                     Ok(format!("home:/remote\norigin:{A}\nllm-sessions:/bin/old\n")),
                     Ok(format!(r#"{{"version":1,"origin_id":"{A}"}}"#)),
-                    Ok("F\tomp\t/remote/s.jsonl\t1700000000\t30\nH\t/remote/s.jsonl\teyJ0eXBlIjoic2Vzc2lvbiIsImlkIjoicyJ9\n".into()),
+                    Ok("F\tomp\t/remote/s.jsonl\t1700000000\t30\ts.jsonl\nH\t/remote/s.jsonl\teyJ0eXBlIjoic2Vzc2lvbiIsImlkIjoicyJ9\n".into()),
                 ]
                 .into_iter()
                 .collect(),
@@ -2865,7 +2865,7 @@ mod tests {
     /// round trip — one `ssh` call, no remote binary.
     #[test]
     fn a_shell_only_host_lists_exact_owners_without_any_binary() {
-        let listing = "F\tomp\t/remote/.omp/agent/sessions/w/held.jsonl\t1700000000\t30\n\
+        let listing = "F\tomp\t/remote/.omp/agent/sessions/w/held.jsonl\t1700000000\t30\t.omp/agent/sessions/w/held.jsonl\n\
              H\t/remote/.omp/agent/sessions/w/held.jsonl\teyJ0eXBlIjoic2Vzc2lvbiIsImlkIjoicyJ9\n\
              T\twork\t0\t1\t900\tomp\t/w\n\
              P\t42\t900\t/remote/.omp/agent/sessions/w/held.jsonl\n";
@@ -2906,7 +2906,10 @@ mod tests {
         ]
         .iter()
         .map(|(path, head)| {
-            format!("F\tomp\t{path}\t1700000000\t30\nH\t{path}\t{head}\nP\t42\t900\t{path}\n")
+            let logical = path.strip_prefix("/remote/").unwrap();
+            format!(
+                "F\tomp\t{path}\t1700000000\t30\t{logical}\nH\t{path}\t{head}\nP\t42\t900\t{path}\n"
+            )
         })
         .collect();
         records.push("T\twork\t0\t1\t900\tomp\t/w\n".into());

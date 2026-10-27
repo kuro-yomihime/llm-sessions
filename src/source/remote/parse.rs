@@ -17,12 +17,16 @@ struct FileRow {
     source: SourceId,
     updated: OffsetDateTime,
     size: u64,
+    /// The path relative to the home as the source's layout names it, which
+    /// the physical path need not (a store directory reached by a symlink).
+    logical: String,
     head: Option<Vec<u8>>,
 }
 
 /// Turn the shell transport's records into rows.
 ///
-/// Framing is one record per line: `F\t<agent>\t<path>\t<mtime>\t<size>`,
+/// Framing is one record per line:
+/// `F\t<agent>\t<path>\t<mtime>\t<size>\t<logical path>`,
 /// `H\t<path>\t<base64 head>`, `S\t<agent>\t<base64 sqlite3 json>`. Anything
 /// else is ignored rather than reported: a host may print a warning of its
 /// own, and a warning must not cost the whole listing.
@@ -39,9 +43,13 @@ pub fn parse_shell_listing(
         let mut fields = line.split('\t');
         match fields.next() {
             Some("F") => {
-                let (Some(agent), Some(path), Some(stamp), Some(size)) =
-                    (fields.next(), fields.next(), fields.next(), fields.next())
-                else {
+                let (Some(agent), Some(path), Some(stamp), Some(size), Some(logical)) = (
+                    fields.next(),
+                    fields.next(),
+                    fields.next(),
+                    fields.next(),
+                    fields.next(),
+                ) else {
                     continue;
                 };
                 let Some(source) = SourceId::parse(agent) else {
@@ -63,6 +71,7 @@ pub fn parse_shell_listing(
                         source,
                         updated,
                         size: size.parse().unwrap_or(0),
+                        logical: logical.to_owned(),
                         head: None,
                     },
                 );
@@ -337,7 +346,7 @@ fn summary_from_head(row: &FileRow, host: &str, path: &str) -> Option<SessionSum
     // parent's session file, one level below the bucket. Such a file is a
     // child even when its directory names no parse-able parent: the process
     // holding it is the parent's, so it must never inherit a route of its own.
-    let (subagent, parent) = if row.source == SourceId::Omp && omp_artifact_child(path) {
+    let (subagent, parent) = if row.source == SourceId::Omp && omp_artifact_child(&row.logical) {
         (
             true,
             Path::new(path)
@@ -376,12 +385,13 @@ fn summary_from_head(row: &FileRow, host: &str, path: &str) -> Option<SessionSum
     })
 }
 
-/// Whether `path`, an OMP transcript the listing found, lies deeper than
-/// `sessions/<bucket>/<file>` — `find`'s `*` crosses `/`, so the glob alone
-/// does not say.
-fn omp_artifact_child(path: &str) -> bool {
-    path.rsplit_once("/.omp/agent/sessions/")
-        .is_some_and(|(_, below)| below.split('/').filter(|part| !part.is_empty()).count() > 2)
+/// Whether `logical`, an OMP transcript's home-relative layout path, lies
+/// deeper than `sessions/<bucket>/<file>` — `find`'s `*` crosses `/`, so the
+/// glob alone does not say.
+fn omp_artifact_child(logical: &str) -> bool {
+    logical
+        .strip_prefix(".omp/agent/sessions/")
+        .is_some_and(|below| below.split('/').filter(|part| !part.is_empty()).count() > 2)
 }
 
 fn stem(path: &str) -> String {
@@ -496,7 +506,11 @@ mod tests {
     fn head_records_for(head: &str, path: &str) -> Vec<String> {
         let encoded = encode_base64(head.as_bytes());
         vec![
-            format!("F\tomp\t{path}\t{EPOCH}.0000000\t{}", head.len()),
+            format!(
+                "F\tomp\t{path}\t{EPOCH}.0000000\t{}\t{}",
+                head.len(),
+                path.strip_prefix("/home/x/").unwrap_or(path)
+            ),
             format!("H\t{path}\t{encoded}"),
         ]
     }
