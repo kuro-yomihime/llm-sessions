@@ -475,13 +475,16 @@ pub(crate) fn pane_delivery_argv(
 /// A pane foregrounding `omp` is not yet proof that *this* `omp` reads the
 /// keyboard: a second session may run in the foreground while the owner
 /// sits suspended or backgrounded in the same pane, so the agent's process
-/// group must be the foreground group of the pane shell's terminal. The
-/// message travels as an argument and on through a tmux buffer, never
-/// through a shell or a `send-keys` key name, so no part of it can become
-/// a command, a key, or a flag. Bracketed paste keeps newlines from
-/// submitting mid-message; only the final Enter is a keypress. If any
-/// check fails the script says why and exits nonzero without touching the
-/// pane.
+/// group must be the foreground group of the pane shell's terminal. Nor is
+/// sharing that group: a headless `omp` the pane's own agent started (a
+/// resume it runs) inherits the group without reading the keyboard, so the
+/// agent must lead it — be the very process tmux names as the pane's
+/// command. The message travels as an argument and on through a tmux
+/// buffer, never through a shell or a `send-keys` key name, so no part of
+/// it can become a command, a key, or a flag. Bracketed paste keeps
+/// newlines from submitting mid-message; only the final Enter is a
+/// keypress. If any check fails the script says why and exits nonzero
+/// without touching the pane.
 pub(crate) const PANE_DELIVERY: &str = r#"set -eu
 addr=$1 pane_pid=$2 agent_pid=$3 expected=$4 session_path=$5 message=$6
 fail() { echo "$*" >&2; exit 1; }
@@ -528,6 +531,7 @@ ${agent_stat##*) }
 EOF
 case "$foreground" in ''|*[!0-9]*) fail "pane $addr has no foreground process group" ;; esac
 [ "$group" = "$foreground" ] || fail "agent pid $agent_pid is not the foreground job of pane $addr"
+[ "$group" = "$agent_pid" ] || fail "agent pid $agent_pid runs inside the foreground job of pane $addr, not as it"
 buffer="llm-sessions-insert-$$"
 trap 'tmux delete-buffer -b "$buffer" 2>/dev/null || :' EXIT
 printf '%s' "$message" | tmux load-buffer -b "$buffer" - \
@@ -1234,6 +1238,64 @@ exec /bin/cat "$@"
             String::from_utf8_lossy(&to_b.stderr)
         );
         assert_eq!(tmux.input(), b"\x1b[200~MESSAGE_FOR_SESSION_B\x1b[201~\r");
+    }
+
+    /// A headless `omp` the pane's agent started — a resume it runs — holds
+    /// its own session and shares the agent's foreground process group, but
+    /// the keyboard is the agent's: that session's message would land in the
+    /// agent's conversation. Only the group's leader is typed to.
+    #[test]
+    fn an_owner_inside_the_foreground_job_but_not_leading_it_is_refused() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let agent_session = dir.path().join("agent.jsonl");
+        let headless_session = dir.path().join("headless.jsonl");
+        std::fs::write(&agent_session, "{}").unwrap();
+        std::fs::write(&headless_session, "{}").unwrap();
+        let sleep = Path::new("/bin/sleep");
+        let agent = owner(sleep, &agent_session);
+        let headless = Command::new(sleep)
+            .arg("60")
+            .stdin(File::open(&headless_session).unwrap())
+            .process_group(i32::try_from(agent.id()).unwrap())
+            .spawn()
+            .unwrap();
+        let tmux = FakeTmux::new(dir.path());
+        let pane_pid = std::process::id().to_string();
+        tmux.foreground(&pane_pid, agent.id());
+        let report = format!("%7 {pane_pid} 1 omp");
+        let deliver = |pid: u32, session: &Path, message: &str| {
+            run_delivery(
+                &tmux,
+                &report,
+                &[
+                    "work:0.1",
+                    &pane_pid,
+                    &pid.to_string(),
+                    "omp",
+                    session.to_str().unwrap(),
+                    message,
+                ],
+            )
+        };
+        let to_headless = deliver(headless.id(), &headless_session, "FOR_HEADLESS");
+        let heard = tmux.input();
+        let to_agent = deliver(agent.id(), &agent_session, "FOR_AGENT");
+        cleanup(headless);
+        cleanup(agent);
+        assert!(!to_headless.status.success());
+        let stderr = String::from_utf8_lossy(&to_headless.stderr);
+        assert!(stderr.contains("not as it"), "{stderr}");
+        assert!(
+            heard.is_empty(),
+            "the pane's agent heard another session's message"
+        );
+        assert!(
+            to_agent.status.success(),
+            "{}",
+            String::from_utf8_lossy(&to_agent.stderr)
+        );
+        assert_eq!(tmux.input(), b"\x1b[200~FOR_AGENT\x1b[201~\r");
     }
 
     #[test]

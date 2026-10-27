@@ -122,8 +122,9 @@ on every write (30 min overall timeout). One writer per conversation:
 - **OMP**: idle sessions use `omp --print --resume`. Running sessions receive
   a literal paste followed by Enter in their owning tmux pane; no attach or
   focus change. The session must be matched exactly, not merely inferred from
-  the working directory. Shell/tool foregrounds and panes without bracketed
-  paste support are refused.
+  the working directory, and its process must be the pane's foreground job
+  itself, not a process running inside it. Shell/tool foregrounds and panes
+  without bracketed paste support are refused.
 - **OpenClaw**: configure the selected instance for gateway WebSocket, HTTP
   agent turns, or explicitly enabled co-located CLI delivery.
 - **Hermes**: configured API instances prefer Runs admission, then synchronous
