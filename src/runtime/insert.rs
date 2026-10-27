@@ -160,19 +160,20 @@ pub fn local_command(
 /// longer backs leaves the row as the scan had it, which [`route`] refuses
 /// as stale rather than taking for a free session.
 ///
-/// `scan` is the listing the row came from. Attribution needs all of it: an
-/// inferred owner claims the newest session in its workspace, and a parent
-/// is running while a subagent of it is. A remote row is returned as is;
-/// `fleet` knows nothing about another machine.
+/// `scan` is every local row known, not only the ones a caller may show:
+/// attribution needs all of them. An inferred owner claims the newest
+/// session in its workspace, and a parent is running while a subagent of
+/// it is — a filter that hides the subagent must not hide that. A remote
+/// row is returned as is; `fleet` knows nothing about another machine.
 ///
 /// Attribution credits each process with one session, so a process holding
 /// another listed transcript first would leave this one looking free. Every
 /// exact holder is therefore checked on its own: a process with the
 /// session's file, or a subagent transcript under it, open makes the row
 /// `Live` in that process whatever attribution chose.
-pub fn reattribute(
+pub fn reattribute<'a>(
     session: &SessionSummary,
-    scan: &[SessionSummary],
+    scan: impl IntoIterator<Item = &'a SessionSummary>,
     fleet: &Fleet,
 ) -> SessionSummary {
     if !session.is_local() {
@@ -180,7 +181,7 @@ pub fn reattribute(
     }
     let key = session.identity();
     let mut rows: Vec<SessionSummary> = scan
-        .iter()
+        .into_iter()
         .filter(|row| row.is_local() && row.identity() != key)
         .cloned()
         .chain(std::iter::once(session.clone()))

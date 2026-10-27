@@ -28,7 +28,9 @@ impl Drop for Server {
 /// Stands in for `omp --print --resume ID -- MESSAGE`: appends the user
 /// turn and an answer to the session file, like the agent would, after
 /// `FAKE_OMP_DELAY` seconds. A message of `fail` exits like a broken CLI.
+/// Every invocation is logged to `$HOME/omp-invocations` first.
 const FAKE_OMP: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/omp-invocations"
 [ "$1" = --print ] && [ "$2" = --resume ] && [ "$4" = -- ] || { echo "bad argv: $*" >&2; exit 2; }
 file="$HOME/.omp/agent/sessions/work/$3.jsonl"
 [ -f "$file" ] || { echo "session not found" >&2; exit 3; }
@@ -304,6 +306,56 @@ fn a_session_its_owner_holds_second_is_not_resumed() {
     assert_eq!(get(&server, "/v1/deliveries").1["deliveries"], json!([]));
     let (_, transcript) = get(&server, "/v1/sessions/target/transcript");
     assert_eq!(texts(&transcript), ["first question"]);
+}
+
+/// A base query that publishes a parent but hides its subagent hides only
+/// the row: the subagent's transcript, held second by a process started
+/// after the scan, still means the parent is running, so nothing resumes it.
+#[test]
+fn a_parent_whose_hidden_subagent_is_held_second_is_not_resumed() {
+    const PARENT: &str = "019e883b-9f77-7000-9e36-27694c4ef2a9";
+    let root = tempfile::tempdir().unwrap();
+    let home = home(root.path());
+    session(&home, "other", "another one");
+    let store = home.join(".omp/agent/sessions/work");
+    let stem = format!("2026-06-02T12-07-49-367Z_{PARENT}");
+    let header = |id: &str, title: &str| {
+        format!(
+            "{}\n",
+            json!({"type":"session","version":3,"id":id,"timestamp":"2026-01-01T00:00:00Z","cwd":"/workspace","title":title})
+        )
+    };
+    fs::write(
+        store.join(format!("{stem}.jsonl")),
+        header(PARENT, "parent"),
+    )
+    .unwrap();
+    let artifacts = store.join(&stem);
+    fs::create_dir(&artifacts).unwrap();
+    let child = artifacts.join("1-FeaturesResearch.jsonl");
+    fs::write(&child, header("child-1", "research")).unwrap();
+    let query = format!("id:{PARENT}");
+    let server = server(&home, &["--allow-insert", "-q", &query], "0");
+    // The policy really does hide the subagent from clients.
+    let (_, listed) = get(&server, "/v1/sessions");
+    let ids: Vec<&str> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert_eq!(ids, [PARENT], "{listed}");
+    assert_eq!(get(&server, "/v1/sessions/child-1").0, 404);
+    // Opened after the server's scan, so only the request-time check sees it.
+    let _owner = Owner::holding(&[store.join("other.jsonl"), child]);
+
+    let (status, body) = post(&server, PARENT, "hello");
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(get(&server, "/v1/deliveries").1["deliveries"], json!([]));
+    assert!(
+        !home.join("omp-invocations").exists(),
+        "no agent CLI may resume a parent whose subagent is running"
+    );
 }
 
 #[test]

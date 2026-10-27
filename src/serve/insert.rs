@@ -328,14 +328,17 @@ async fn post_message(
     let session = resolve(&app, &id, origin.as_deref(), source).await?;
     // Routing re-proves ownership against the kernel now: the poller's
     // liveness is a scan old, and a message must never resume a session a
-    // live agent opened since, nor one whose owners cannot be seen.
+    // live agent opened since, nor one whose owners cannot be seen. The
+    // evidence is every local row, withheld ones too: policy decides what a
+    // client may see, never which processes hold a conversation.
     let worker = app.clone();
     let target = session.clone();
     let command = tokio::task::spawn_blocking(move || {
         let mut fleet = Fleet::default();
         fleet.refresh();
         let scan = worker.snapshot.borrow().clone();
-        let target = insert::reattribute(&target, &scan.sessions, &fleet);
+        let target =
+            insert::reattribute(&target, scan.sessions.iter().chain(&scan.withheld), &fleet);
         let source = crate::source::find(&worker.adapters, target.source);
         insert::route(&target, source, &fleet, &message)
     })
