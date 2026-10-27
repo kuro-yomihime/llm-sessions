@@ -77,7 +77,14 @@ fn command(home: &Path) -> Command {
             ),
         )
         .env_remove("LLMS_TOKEN")
-        .env_remove("LLMS_BIND");
+        .env_remove("LLMS_BIND")
+        // Never the tmux this suite runs in: a fixture owner descends from
+        // that pane, so the server would route the message to it.
+        .env(
+            "TMUX",
+            format!("{},0,0", home.parent().unwrap().join("no-tmux").display()),
+        )
+        .env_remove("TMUX_PANE");
     cmd
 }
 
