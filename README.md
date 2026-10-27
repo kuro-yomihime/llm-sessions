@@ -144,10 +144,12 @@ HTTP routes remain read-only; a separately configured agent gateway can deliver
 to that remote session. Subagents and `--read-only` are refused.
 
 Before a remote idle send, both the workspace and recorded working directory
-are checked for a competing agent. Rows with neither a session file nor a
-directory to check are refused. A parent's live badge inherited from a
-subagent does not authorize pane delivery to the parent. Refusal reasons
-appear on the TUI status line.
+are checked for a competing agent, and the session file and every transcript
+under its subagent directory for a process holding one open, compared by
+physical path; a path that cannot be resolved is refused. Rows with neither a
+session file nor a directory to check are refused. A parent's live badge
+inherited from a subagent does not authorize pane delivery to the parent.
+Refusal reasons appear on the TUI status line.
 
 For tmux delivery, leave OMP at its normal input prompt with an empty composer:
 insertion cannot detect dialogs and does not erase an existing draft. Delivery

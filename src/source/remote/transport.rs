@@ -532,16 +532,28 @@ fn literal_prefix(glob: &str) -> &str {
 /// `find` the newest transcripts of one source, then emit a bounded head of
 /// each. One pipeline, so a host with thousands of files still costs one
 /// round trip and at most [`REMOTE_FILES_PER_SOURCE`] head reads.
+///
+/// Each root is resolved to its physical path before `find` walks it, so a
+/// home reached through a symlink lists the paths `/proc/<pid>/fd` reports:
+/// the owner inventory and the delivery guard join on exactly those. A
+/// root that cannot be resolved lists nothing, like one that is missing.
 pub(super) fn files_script(home: &str, agent: &str, globs: &[&str]) -> String {
     let mut finds = String::new();
     for glob in globs {
-        let root = format!("{home}/{}", literal_prefix(glob));
+        let prefix = literal_prefix(glob);
+        let root = format!("{home}/{prefix}");
+        let below = if prefix.is_empty() {
+            format!("/{glob}")
+        } else {
+            glob[prefix.len()..].to_owned()
+        };
         // Writing into a `String` cannot fail.
         let _ = write!(
             finds,
-            "find {} -path {} -type f -printf 'F\\t{agent}\\t%p\\t%T@\\t%s\\n' 2>/dev/null; ",
+            "if root=$(CDPATH= cd -P -- {} 2>/dev/null && pwd -P); then \
+             find \"$root\" -path \"${{root%/}}\"{} -type f -printf 'F\\t{agent}\\t%p\\t%T@\\t%s\\n' 2>/dev/null; fi; ",
             crate::runtime::resume::shell_quote(root.trim_end_matches('/')),
-            crate::runtime::resume::shell_quote(&format!("{home}/{glob}")),
+            crate::runtime::resume::shell_quote(&below),
         );
     }
     format!(
@@ -723,6 +735,79 @@ fi
                 .lines()
                 .any(|line| line == expected),
             "the exact open transcript must resolve to its ancestor pane"
+        );
+    }
+
+    /// A home reached through a symlink lists transcripts by their physical
+    /// path, the one `/proc/<pid>/fd` and so the owner inventory report: an
+    /// open transcript joins its owner instead of looking idle.
+    #[test]
+    fn a_symlinked_home_lists_physical_paths_that_join_their_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let physical = std::fs::canonicalize(dir.path()).unwrap().join("physical");
+        let session = physical.join(".omp/agent/sessions/project/session.jsonl");
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        std::fs::write(
+            &session,
+            "{\"type\":\"session\",\"id\":\"s1\",\"cwd\":\"/w\"}\n",
+        )
+        .unwrap();
+        let home = dir.path().join("home");
+        std::os::unix::fs::symlink(&physical, &home).unwrap();
+        let mut agent = Command::new("/bin/bash")
+            .args(["-c", "exec -a omp sleep 60"])
+            .stdin(std::fs::File::open(&session).unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !std::fs::read(format!("/proc/{}/cmdline", agent.id()))
+            .unwrap_or_default()
+            .starts_with(b"omp\0")
+        {
+            if std::time::Instant::now() >= deadline {
+                let _ = agent.kill();
+                let _ = agent.wait();
+                panic!("agent did not exec");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let script = format!(
+            "{}{OWNER_INVENTORY_SCRIPT}",
+            files_script(
+                home.to_str().unwrap(),
+                "omp",
+                &[
+                    ".omp/agent/sessions/*/*.jsonl",
+                    ".omp/agent/sessions/*/*/*.jsonl"
+                ]
+            )
+        );
+        let output = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let pid = agent.id();
+        let _ = agent.kill();
+        let _ = agent.wait();
+        assert!(output.status.success(), "{output:?}");
+        let raw = String::from_utf8(output.stdout).unwrap();
+        let mut rows =
+            super::super::parse::parse_shell_listing(&raw, "h", &std::collections::HashMap::new());
+        for row in &mut rows {
+            row.origin_id = Some("b".into());
+        }
+        let inventory = super::super::parse::parse_owner_inventory(&raw);
+        super::super::parse::apply_owners(&mut rows, &inventory, "b");
+        assert_eq!(rows.len(), 1, "{raw}");
+        assert_eq!(
+            rows[0].locator,
+            crate::model::Locator::File { path: session }
+        );
+        assert_eq!(
+            rows[0].liveness,
+            crate::model::Liveness::Live { pid },
+            "{raw}"
         );
     }
 

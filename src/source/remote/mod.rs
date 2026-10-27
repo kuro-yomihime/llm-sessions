@@ -469,10 +469,10 @@ fn resume_route(session: &SessionSummary) -> Option<&AccessRoute> {
 ///   open-file join) after first re-reading the peer's origin marker.
 /// * An idle session with a headless agent CLI (`omp`, `hermes`,
 ///   `opencode`) runs that CLI directly, after a guard script refuses a
-///   session file some process now holds open, or a same-agent process
-///   now sitting in the workspace or the recorded directory — the scan's
-///   idle verdict can be stale, and a competing writer is worse than a
-///   refused send.
+///   session file, or a subagent transcript under it, some process now
+///   holds open, or a same-agent process now sitting in the workspace or
+///   the recorded directory — the scan's idle verdict can be stale, and a
+///   competing writer is worse than a refused send.
 ///
 /// Anything else — a running session without an exact OMP owner, an
 /// inferred owner, an unsupported agent — is refused, never downgraded to
@@ -651,27 +651,72 @@ observed=$(printf '%s' "$observed" | tr 'ABCDEF' 'abcdef')
 
 /// Execution-time guard for a headless send to a session the scan called
 /// idle. The scan's verdict can be stale, so before the agent CLI runs,
-/// `/proc` is asked again: any process holding the session file open, or a
+/// `/proc` is asked again: any process holding the session file open, or
+/// any file under its subagent directory (`<transcript minus .jsonl>/`, at
+/// any depth: a running subagent means a running parent), or a
 /// same-agent process sitting in the workspace or the recorded cwd — a
 /// shell listing records its path there, never in the workspace — is a
 /// competing writer and the send is refused. One directory both fields
 /// name is scanned once, and a row with no session file and no directory
 /// to inspect cannot be checked at all, so it is refused rather than run
-/// blind. Both directories are resolved to their physical paths, as
-/// `/proc` reports a cwd, and one that exists but cannot be resolved is
-/// refused. `$1` is the session path (empty for a locator without one),
-/// `$2` the workspace (empty when unknown), `$3` the agent name, `$4`
-/// the recorded cwd; the CLI to exec follows as `$5` onward. Only the
-/// user's own processes are visible, exactly like the local `/proc` scan.
+/// blind. `/proc` reports physical paths, so the session file (through
+/// any symlinks, its own included), its subagent directory and both
+/// directories are resolved to theirs first, and a path that cannot be
+/// resolved is refused. `$1` is the session path (empty for a locator
+/// without one), `$2` the workspace (empty when unknown), `$3` the agent
+/// name, `$4` the recorded cwd; the CLI to exec follows as `$5` onward.
+/// Only the user's own processes are visible, exactly like the local
+/// `/proc` scan.
 const IDLE_GUARD: &str = r#"session_path=$1 workspace=$2 agent=$3 recorded_cwd=$4
 shift 4
 fail() { echo "$*" >&2; exit 1; }
+# The physical path of a directory, as `/proc` names it.
+physical_dir() { (CDPATH= cd -P -- "$1" 2>/dev/null && pwd -P); }
+# The physical path of a file: its own symlinks followed (bounded), then
+# its directory resolved. The file itself need not exist.
+physical_file() {
+    pf_path=$1 pf_hops=0
+    while [ -L "$pf_path" ]; do
+        pf_hops=$((pf_hops + 1))
+        [ "$pf_hops" -le 40 ] || return 1
+        pf_target=$(readlink "$pf_path") || return 1
+        case "$pf_target" in
+        /*) pf_path=$pf_target ;;
+        *) pf_path=${pf_path%/*}/$pf_target ;;
+        esac
+    done
+    case "$pf_path" in */*) ;; *) return 1 ;; esac
+    pf_dir=$(physical_dir "${pf_path%/*}/") && [ -n "$pf_dir" ] || return 1
+    printf '%s/%s' "${pf_dir%/}" "${pf_path##*/}"
+}
 if [ -n "$session_path" ]; then
+    file=$(physical_file "$session_path") && [ -n "$file" ] ||
+        fail "cannot resolve $session_path to check who holds it open"
+    # Subagent transcripts live beside the session file it was listed
+    # under, and beside the file a symlink leads to; either may exist.
+    subagents= subagents_too=
+    case "$session_path" in
+    *.jsonl)
+        for artifacts in "${session_path%.jsonl}" "${file%.jsonl}"; do
+            [ -e "$artifacts" ] || [ -L "$artifacts" ] || continue
+            resolved=$(physical_dir "$artifacts") && [ -n "$resolved" ] ||
+                fail "cannot resolve $artifacts to check its subagents"
+            if [ -z "$subagents" ]; then subagents=$resolved; else subagents_too=$resolved; fi
+        done
+        ;;
+    esac
     for fd in /proc/[0-9]*/fd/*; do
-        [ "$(readlink "$fd" 2>/dev/null)" = "$session_path" ] || continue
+        link=$(readlink "$fd" 2>/dev/null) || continue
         pid=${fd#/proc/}
         pid=${pid%/fd/*}
-        [ "$pid" = "$$" ] || fail "pid $pid still holds $session_path open"
+        [ "$pid" = "$$" ] && continue
+        [ "$link" = "$file" ] && fail "pid $pid still holds $session_path open"
+        for artifacts in "$subagents" "$subagents_too"; do
+            [ -n "$artifacts" ] || continue
+            case "$link" in
+            "$artifacts"/*) fail "pid $pid holds $link open, a subagent of $session_path" ;;
+            esac
+        done
     done
 fi
 inspected=
@@ -2080,6 +2125,109 @@ mod tests {
             "{unresolvable:?}"
         );
         assert!(unresolvable.stdout.is_empty(), "{unresolvable:?}");
+    }
+
+    /// Runs the production guard on `session_path` with no directory to
+    /// inspect, `/bin/echo DISPATCHED` standing in for the agent CLI.
+    fn guard(state: &Path, session_path: &Path) -> std::process::Output {
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{ORIGIN_PRELUDE}{IDLE_GUARD}"))
+            .args(["delivery", B])
+            .arg(session_path)
+            .args(["", "omp", "", "/bin/echo", "DISPATCHED"])
+            .env("XDG_STATE_HOME", state)
+            .output()
+            .unwrap()
+    }
+
+    fn refused(output: &std::process::Output, reason: &str) {
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{output:?}"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "the agent CLI must not run: {output:?}"
+        );
+    }
+
+    fn dispatched(output: &std::process::Output) {
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"DISPATCHED\n", "{output:?}");
+    }
+
+    /// A parent's subagent writes the same conversation: a process holding
+    /// any transcript under the parent's subagent directory, at any depth,
+    /// is a competing writer even though nothing holds the parent's file.
+    #[test]
+    fn idle_guard_refuses_a_parent_whose_subagent_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(state.join("llm-sessions")).unwrap();
+        std::fs::write(state.join("llm-sessions/origin-id"), format!("{B}\n")).unwrap();
+        let stem = dir
+            .path()
+            .join("sessions/work/2026-06-02T12-07-49-367Z_019e883b-9f77-7000-9e36-27694c4ef2a9");
+        let parent = stem.with_extension("jsonl");
+        let child = stem.join("1-FeaturesResearch.jsonl");
+        let grandchild = stem.join("1-FeaturesResearch/1-Deeper.jsonl");
+        std::fs::create_dir_all(grandchild.parent().unwrap()).unwrap();
+        for file in [&parent, &child, &grandchild] {
+            std::fs::write(file, "{}\n").unwrap();
+        }
+        // A neighbour whose name merely extends the stem is not a subagent.
+        let neighbour = PathBuf::from(format!("{}-other.jsonl", stem.display()));
+        std::fs::write(&neighbour, "{}\n").unwrap();
+
+        dispatched(&guard(&state, &parent));
+        for held in [&child, &grandchild] {
+            let open = std::fs::File::open(held).unwrap();
+            refused(&guard(&state, &parent), "a subagent of");
+            drop(open);
+        }
+        let open = std::fs::File::open(&neighbour).unwrap();
+        dispatched(&guard(&state, &parent));
+        drop(open);
+    }
+
+    /// `/proc` names the physical file, so a transcript listed through a
+    /// symlinked directory, or itself a symlink, is resolved before the
+    /// comparison; one that cannot be resolved is refused.
+    #[test]
+    fn idle_guard_resolves_transcript_aliases_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(state.join("llm-sessions")).unwrap();
+        std::fs::write(state.join("llm-sessions/origin-id"), format!("{B}\n")).unwrap();
+        let physical = dir.path().join("physical");
+        let parent = physical.join("parent.jsonl");
+        let child = physical.join("parent/1-Child.jsonl");
+        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+        std::fs::write(&parent, "{}\n").unwrap();
+        std::fs::write(&child, "{}\n").unwrap();
+        let home = dir.path().join("home");
+        std::os::unix::fs::symlink(&physical, &home).unwrap();
+        let through_dir = home.join("parent.jsonl");
+        let file_link = dir.path().join("linked.jsonl");
+        std::os::unix::fs::symlink("home/parent.jsonl", &file_link).unwrap();
+
+        for alias in [&through_dir, &file_link] {
+            dispatched(&guard(&state, alias));
+            let open = std::fs::File::open(&parent).unwrap();
+            refused(&guard(&state, alias), "still holds");
+            drop(open);
+            let open = std::fs::File::open(&child).unwrap();
+            refused(&guard(&state, alias), "a subagent of");
+            drop(open);
+        }
+
+        let missing = dir.path().join("gone/parent.jsonl");
+        refused(&guard(&state, &missing), "cannot resolve");
+        let looped = dir.path().join("loop.jsonl");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        refused(&guard(&state, &looped), "cannot resolve");
     }
 
     #[test]
