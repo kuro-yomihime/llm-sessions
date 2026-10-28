@@ -561,7 +561,7 @@ fn literal_prefix(glob: &str) -> &str {
 /// longer name the layout (`~/.omp` linked to `store-omp`), and a row's
 /// kind is judged by the layout.
 pub(super) fn files_script(home: &str, agent: &str, globs: &[&str]) -> String {
-    let finds = finds(home, globs, |logical| {
+    let finds = finds(home, globs, "-type f", |logical| {
         format!("F\\t{agent}\\t%p\\t%T@\\t%s\\t{logical}%P\\n")
     });
     format!(
@@ -575,23 +575,32 @@ pub(super) fn files_script(home: &str, agent: &str, globs: &[&str]) -> String {
 
 /// Emit each index file `globs` match whole, as `X\t<agent>\t<path>\t<base64>`,
 /// from the same physical roots [`files_script`] walks, so an index joins
-/// the transcripts beside it by directory. One over [`REMOTE_INDEX_BYTES`]
+/// the transcripts beside it by directory. An index reached through a
+/// symlink is read through it, as `OpenClaw::list`'s `fs::read` does: the
+/// walk matches the link itself, so it is never silently left out. One over
+/// [`REMOTE_INDEX_BYTES`], or one that is not a readable regular file once
+/// followed — a dangling link, a link to a directory, an unreadable file —
 /// is announced with an empty body rather than shipped: the parser then
 /// knows an index exists that it could not read, which is not the same as
 /// an index that classifies nothing.
 pub(super) fn index_script(home: &str, agent: &str, globs: &[&str]) -> String {
-    let finds = finds(home, globs, |_| format!("{agent}\\t%p\\t%s\\n"));
+    let finds = finds(home, globs, "\\( -type f -o -type l \\)", |_| {
+        format!("{agent}\\t%p\\n")
+    });
     format!(
-        "{{ {finds}}} | while IFS=\"$(printf '\\t')\" read -r src path size; do \
+        "{{ {finds}}} | while IFS=\"$(printf '\\t')\" read -r src path; do \
          printf 'X\\t%s\\t%s\\t' \"$src\" \"$path\"; \
-         if [ \"$size\" -le {REMOTE_INDEX_BYTES} ]; then base64 < \"$path\" | tr -d '\\n'; fi; \
+         if [ -f \"$path\" ] && size=$(wc -c 2>/dev/null < \"$path\" | tr -d ' ') \
+         && [ \"$size\" -le {REMOTE_INDEX_BYTES} ] 2>/dev/null; then \
+         base64 2>/dev/null < \"$path\" | tr -d '\\n'; fi; \
          printf '\\n'; done\n"
     )
 }
 
-/// One `find` per glob below its physical root, each match printed with
-/// the `-printf` format `record` makes of the glob's logical prefix.
-fn finds(home: &str, globs: &[&str], record: impl Fn(&str) -> String) -> String {
+/// One `find` per glob below its physical root, keeping the entries the
+/// `kinds` test admits, each printed with the `-printf` format `record`
+/// makes of the glob's logical prefix.
+fn finds(home: &str, globs: &[&str], kinds: &str, record: impl Fn(&str) -> String) -> String {
     let mut finds = String::new();
     for glob in globs {
         let prefix = literal_prefix(glob);
@@ -611,7 +620,7 @@ fn finds(home: &str, globs: &[&str], record: impl Fn(&str) -> String) -> String 
             finds,
             "if root=$(CDPATH= cd -P -- {} 2>/dev/null && pwd -P); then \
              pattern=$(printf '%s\\n' \"${{root%/}}\" | sed {}); \
-             find \"$root\" -path \"$pattern\"{} -type f -printf {} 2>/dev/null; fi; ",
+             find \"$root\" -path \"$pattern\"{} {kinds} -printf {} 2>/dev/null; fi; ",
             crate::runtime::resume::shell_quote(root.trim_end_matches('/')),
             crate::runtime::resume::shell_quote(FIND_PATTERN_ESCAPE),
             crate::runtime::resume::shell_quote(&below),

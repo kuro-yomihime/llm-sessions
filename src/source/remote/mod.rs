@@ -2372,6 +2372,78 @@ mod tests {
         }
     }
 
+    /// A `sessions.json` reached through a symlink classifies the
+    /// transcripts beside it, as the native listing's `fs::read` does: the
+    /// child it names is refused delivery, the main session beside it stays
+    /// deliverable. A dangling index link is an index that could not be
+    /// read, so it clears nothing beside it.
+    #[test]
+    fn a_shell_listed_openclaw_subagent_behind_a_symlinked_index_is_refused_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        let transcript = |directory: &str, id: &str| {
+            let path = home.join(directory).join(format!("{id}.jsonl"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{{\"type\":\"session\",\"id\":\"{id}\"}}\n")).unwrap();
+        };
+        transcript(".openclaw/agents/main/sessions", "main-id");
+        transcript(".openclaw/agents/main/sessions", "child-id");
+        let target = home.join("index-elsewhere.json");
+        std::fs::write(
+            &target,
+            r#"{"agent:main:main":{"sessionId":"main-id"},"agent:main:subagent:child-key":{"sessionId":"child-id"}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            &target,
+            home.join(".openclaw/agents/main/sessions/sessions.json"),
+        )
+        .unwrap();
+        transcript(".openclaw/agents/dangling/sessions", "dangling-id");
+        std::os::unix::fs::symlink(
+            home.join("missing.json"),
+            home.join(".openclaw/agents/dangling/sessions/sessions.json"),
+        )
+        .unwrap();
+
+        let mut host = Host::from_route_hop(&hop(B, "worker"), Path::new("/local"));
+        host.config.sources = vec!["openclaw".into()];
+        host.probe
+            .set(Ok(Probe {
+                home: home.clone(),
+                llm_sessions: None,
+                sqlite3: false,
+                origin_id: B.into(),
+                federation: 0,
+            }))
+            .unwrap();
+        host.scripted = Some(transport::Scripted {
+            execute: true,
+            ..transport::Scripted::default()
+        });
+        let sources = sources();
+        let scan = host
+            .list_with(&sources, &DiscoveryContext::default())
+            .unwrap();
+        let listed = |id: &str| {
+            scan.sessions
+                .iter()
+                .find(|row| row.id == id)
+                .unwrap_or_else(|| panic!("{id} is listed in {:?}", scan.sessions))
+        };
+
+        let child = listed("child-id");
+        assert!(child.subagent, "the linked index names a subagent");
+        let refusal = insert_command(child, &sources, "child-message-must-be-refused").unwrap_err();
+        assert!(refusal.contains("subagent"), "{refusal}");
+        let dangling = listed("dangling-id");
+        assert!(dangling.subagent, "a dangling index link clears nothing");
+        assert!(insert_command(dangling, &sources, "hi").is_err());
+        let main = listed("main-id");
+        assert!(!main.subagent);
+        assert!(insert_command(main, &sources, "hi").is_ok());
+    }
+
     #[test]
     fn insert_command_reuses_the_resume_route_rules() {
         let sources = sources();

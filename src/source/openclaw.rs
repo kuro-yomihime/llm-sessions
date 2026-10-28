@@ -418,7 +418,7 @@ impl Source for OpenClaw {
     }
 
     /// JSONL only: the shell transport takes one database path, and
-    /// `OpenClaw` keeps one per agent. Its [`REMOTE_INDEXES`] travel with
+    /// `OpenClaw` keeps one per agent. Its `REMOTE_INDEXES` travel with
     /// the listing, so shell discovery knows a subagent as `list` does.
     fn remote_layout(&self) -> RemoteLayout {
         RemoteLayout {
