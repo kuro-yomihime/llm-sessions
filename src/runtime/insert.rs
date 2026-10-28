@@ -160,11 +160,13 @@ pub fn local_command(
 /// longer backs leaves the row as the scan had it, which [`route`] refuses
 /// as stale rather than taking for a free session.
 ///
-/// `scan` is every local row known, not only the ones a caller may show:
-/// attribution needs all of them. An inferred owner claims the newest
-/// session in its workspace, and a parent is running while a subagent of
-/// it is — a filter that hides the subagent must not hide that. A remote
-/// row is returned as is; `fleet` knows nothing about another machine.
+/// `scan` is every local row, not only the ones a caller may show, as
+/// listed after `fleet` was read: attribution needs all of them. An
+/// inferred owner claims the newest session in its workspace, and a parent
+/// is running while a subagent of it is — a filter that hides the subagent
+/// must not hide that, and neither may a listing taken before the subagent
+/// existed. A remote row is returned as is; `fleet` knows nothing about
+/// another machine.
 ///
 /// Attribution credits each process with one session, so a process holding
 /// another listed transcript first would leave this one looking free. Every

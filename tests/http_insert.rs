@@ -315,32 +315,48 @@ fn a_session_its_owner_holds_second_is_not_resumed() {
     assert_eq!(texts(&transcript), ["first question"]);
 }
 
+/// An OMP session id, and the stem OMP names its transcript and its
+/// subagents' artifact directory with.
+const PARENT: &str = "019e883b-9f77-7000-9e36-27694c4ef2a9";
+const PARENT_STEM: &str = "2026-06-02T12-07-49-367Z_019e883b-9f77-7000-9e36-27694c4ef2a9";
+
+/// An OMP session header recording `/workspace`.
+fn header(id: &str, title: &str) -> String {
+    format!(
+        "{}\n",
+        json!({"type":"session","version":3,"id":id,"timestamp":"2026-01-01T00:00:00Z","cwd":"/workspace","title":title})
+    )
+}
+
+/// Write `PARENT`'s transcript into `store`.
+fn parent(store: &Path) {
+    fs::write(
+        store.join(format!("{PARENT_STEM}.jsonl")),
+        header(PARENT, "parent"),
+    )
+    .unwrap();
+}
+
+/// Write `PARENT`'s first subagent transcript into `store`, returning it.
+fn subagent(store: &Path) -> PathBuf {
+    let artifacts = store.join(PARENT_STEM);
+    fs::create_dir(&artifacts).unwrap();
+    let child = artifacts.join("1-FeaturesResearch.jsonl");
+    fs::write(&child, header("child-1", "research")).unwrap();
+    child
+}
+
 /// A base query that publishes a parent but hides its subagent hides only
 /// the row: the subagent's transcript, held second by a process started
 /// after the scan, still means the parent is running, so nothing resumes it.
 #[test]
 fn a_parent_whose_hidden_subagent_is_held_second_is_not_resumed() {
-    const PARENT: &str = "019e883b-9f77-7000-9e36-27694c4ef2a9";
     let root = tempfile::tempdir().unwrap();
     let home = home(root.path());
     session(&home, "other", "another one");
     let store = home.join(".omp/agent/sessions/work");
-    let stem = format!("2026-06-02T12-07-49-367Z_{PARENT}");
-    let header = |id: &str, title: &str| {
-        format!(
-            "{}\n",
-            json!({"type":"session","version":3,"id":id,"timestamp":"2026-01-01T00:00:00Z","cwd":"/workspace","title":title})
-        )
-    };
-    fs::write(
-        store.join(format!("{stem}.jsonl")),
-        header(PARENT, "parent"),
-    )
-    .unwrap();
-    let artifacts = store.join(&stem);
-    fs::create_dir(&artifacts).unwrap();
-    let child = artifacts.join("1-FeaturesResearch.jsonl");
-    fs::write(&child, header("child-1", "research")).unwrap();
+    parent(&store);
+    let child = subagent(&store);
     let query = format!("id:{PARENT}");
     let server = server(&home, &["--allow-insert", "-q", &query], "0");
     // The policy really does hide the subagent from clients.
@@ -363,6 +379,39 @@ fn a_parent_whose_hidden_subagent_is_held_second_is_not_resumed() {
         !home.join("omp-invocations").exists(),
         "no agent CLI may resume a parent whose subagent is running"
     );
+}
+
+/// A subagent spawned after the server's last scan is the parent's all the
+/// same: the request lists the store afresh, so a process holding the new
+/// child's transcript, second beside another session, makes the parent
+/// running, and nothing resumes it while that process lives.
+#[test]
+fn a_parent_whose_subagent_appeared_after_the_scan_is_not_resumed() {
+    let root = tempfile::tempdir().unwrap();
+    let home = home(root.path());
+    session(&home, "other", "another one");
+    let store = home.join(".omp/agent/sessions/work");
+    parent(&store);
+    let server = server(&home, &["--allow-insert"], "0");
+    // The server's scan lists the parent, and no subagent yet.
+    assert_eq!(get(&server, &format!("/v1/sessions/{PARENT}")).0, 200);
+    assert_eq!(get(&server, "/v1/sessions/child-1").0, 404);
+    let child = subagent(&store);
+    let mut owner = Owner::holding(&[store.join("other.jsonl"), child]);
+
+    let (status, body) = post(&server, PARENT, "hello");
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        owner.0.try_wait().unwrap().is_none(),
+        "the owner still runs"
+    );
+    assert_eq!(get(&server, "/v1/deliveries").1["deliveries"], json!([]));
+    assert!(
+        !home.join("omp-invocations").exists(),
+        "no agent CLI may resume a parent whose subagent is running"
+    );
+    // Still the poller's scan: only the request listed the store afresh.
+    assert_eq!(get(&server, "/v1/sessions/child-1").0, 404);
 }
 
 #[test]

@@ -139,6 +139,22 @@ pub fn guarded_scan(
     scan
 }
 
+/// This machine's rows as `sources` list them now, stamped with its origin
+/// as every listing's are, and nothing more: no liveness, archive state,
+/// peers or borrowed usage. For a check that must see what is on disk at
+/// the moment it acts, a transcript written since the last published scan
+/// included, rather than what that scan saw.
+pub fn local_scan(home: &Path, sources: &[Box<dyn Source>]) -> Scan {
+    let mut scan = scan_with(sources, None, None);
+    // Unstamped when the identity is unreadable, exactly as `Loader::scan`
+    // leaves its rows then, so the two observations key rows alike.
+    if let Ok(origin) = crate::federation::read_origin(home) {
+        scan.attribute(Some(&origin));
+    }
+    scan.assemble();
+    scan
+}
+
 /// OMP and Claude only record spend inside the transcript, so tier 1 cannot
 /// price them. `llm-sessions index` already parsed those bodies; borrow its answer
 /// rather than reparsing 280 MB to fill a column.

@@ -72,10 +72,6 @@ pub(super) struct Snapshot {
     /// base query, in scan order (running first, then newest). Subagent and
     /// archived rows stay here for id resolution; listings filter them.
     pub sessions: Vec<SessionSummary>,
-    /// The local rows that policy withheld. Never published nor resolvable
-    /// by id; kept only as ownership evidence, since a hidden subagent's
-    /// open transcript still means its published parent is running.
-    pub withheld: Vec<SessionSummary>,
     /// Debounced status of each watched session.
     pub statuses: HashMap<Key, StatusBlock>,
     /// The watched rows as a JSON array: the stream's payload, and what
@@ -298,11 +294,6 @@ impl Poller {
             self.warn(failure);
         }
         let sessions = policy_filter(self.loader.home(), &self.base, &self.sources, &mut scan);
-        let withheld: Vec<SessionSummary> = scan
-            .sessions
-            .into_iter()
-            .filter(SessionSummary::is_local)
-            .collect();
 
         let window = time::Duration::try_from(self.window).unwrap_or(time::Duration::MAX);
         let mut statuses = HashMap::new();
@@ -354,7 +345,6 @@ impl Poller {
 
         let mut snapshot = Snapshot {
             sessions: Vec::new(),
-            withheld,
             statuses,
             watched: String::new(),
             peers,
@@ -373,8 +363,6 @@ impl Poller {
 /// `body:` terms are answered by this machine's index, which knows nothing
 /// about other origins: a remote row simply does not pass a body query,
 /// rather than being matched against some local session's hits.
-///
-/// Returns the rows that pass; `scan.sessions` keeps the ones withheld.
 pub(super) fn policy_filter(
     home: &std::path::Path,
     base: &Query,
@@ -387,18 +375,17 @@ pub(super) fn policy_filter(
         Some(Err(_)) => Some(HashSet::new()),
     };
     let indexed = hits.is_some();
-    let (published, withheld): (Vec<_>, Vec<_>) = std::mem::take(&mut scan.sessions)
-        .into_iter()
-        .partition(|session| {
-            (sources.is_empty() || sources.contains(&session.source))
-                && (!indexed || session.is_local())
+    scan.sessions
+        .drain(..)
+        .filter(|session| sources.is_empty() || sources.contains(&session.source))
+        .filter(|session| {
+            (!indexed || session.is_local())
                 && hits
                     .as_ref()
                     .is_none_or(|hits| hits.contains(&(session.source, session.id.clone())))
                 && base.matches(session)
-        });
-    scan.sessions = withheld;
-    published
+        })
+        .collect()
 }
 
 #[cfg(test)]

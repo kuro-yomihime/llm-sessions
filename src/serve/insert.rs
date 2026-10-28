@@ -6,10 +6,11 @@
 //! started without the flag stays read-only by construction. The routing
 //! policy is [`insert::route`], shared with the TUI's command harnesses —
 //! one writer per conversation, subagents and remote rows refused —
-//! proven against a fresh `/proc` read at request time, not the poller's
-//! last scan, by [`insert::reattribute`]. Configured gateway harnesses and
-//! SSH are the TUI's alone. The agent writes the turn; this server only
-//! runs its CLI (or the pane delivery script) and reports the exit.
+//! proven against a fresh `/proc` read and a fresh listing at request
+//! time, not the poller's last scan, by [`insert::reattribute`].
+//! Configured gateway harnesses and SSH are the TUI's alone. The agent
+//! writes the turn; this server only runs its CLI (or the pane delivery
+//! script) and reports the exit.
 //!
 //! A delivery is `pending` until the agent exits, then `delivered` or
 //! `failed`. The flip waits for a scan that began after the agent exited,
@@ -34,6 +35,7 @@ use tokio::sync::watch;
 
 use super::poll::{Rescan, lock};
 use super::router::{ApiError, App, SessionQuery, qualifiers, resolve};
+use crate::catalog::loader::local_scan;
 use crate::model::{SessionKey, SessionSummary};
 use crate::runtime::insert::{self, Delivery, Refusal};
 use crate::runtime::live::Fleet;
@@ -326,21 +328,31 @@ async fn post_message(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "message is empty"));
     }
     let session = resolve(&app, &id, origin.as_deref(), source).await?;
-    // Routing re-proves ownership against the kernel now: the poller's
-    // liveness is a scan old, and a message must never resume a session a
-    // live agent opened since, nor one whose owners cannot be seen. The
-    // evidence is every local row, withheld ones too: policy decides what a
-    // client may see, never which processes hold a conversation.
+    // Routing re-proves ownership now, against the kernel and the disk:
+    // the poller's scan is a tick old, and a message must never resume a
+    // session a live agent opened since — its own transcript or a
+    // subagent's, even one spawned after that scan — nor one whose owners
+    // cannot be seen. The listing is every local row, unfiltered: policy
+    // decides what a client may see, never which processes hold a
+    // conversation.
     let worker = app.clone();
     let target = session.clone();
     let command = tokio::task::spawn_blocking(move || {
+        // The kernel first, the disk after: every transcript a process held
+        // when the fleet was read existed by then, so this listing has it.
         let mut fleet = Fleet::default();
         fleet.refresh();
-        let scan = worker.snapshot.borrow().clone();
-        let target =
-            insert::reattribute(&target, scan.sessions.iter().chain(&scan.withheld), &fleet);
+        let listed = local_scan(&worker.home, &worker.adapters).sessions;
+        let target = insert::reattribute(&target, &listed, &fleet);
         let source = crate::source::find(&worker.adapters, target.source);
-        insert::route(&target, source, &fleet, &message)
+        let command = insert::route(&target, source, &fleet, &message)?;
+        // A resume rests on the listing showing no holder. One that does
+        // not show the session itself — its store failed to list, or it is
+        // gone — shows none of its subagents either, so it proves nothing.
+        if target.liveness.pid().is_none() && !listed.iter().any(|row| row.key() == target.key()) {
+            return Err(Refusal::Unknown);
+        }
+        Ok(command)
     })
     .await
     .map_err(|e| ApiError::internal(format!("routing the message panicked: {e}")))?
@@ -395,10 +407,12 @@ mod tests {
 
     const TOKEN: &str = "s3cret";
 
-    /// Resumes a session with `sh -c <script>`, so a test chooses how the
-    /// agent behaves; never opens anything.
+    /// Lists `listed` (or fails to, when `None`) and resumes a session with
+    /// `sh -c <script>`, so a test chooses how the store and the agent
+    /// behave at request time; never opens anything.
     struct Fake {
         script: Option<&'static str>,
+        listed: Option<Vec<SessionSummary>>,
     }
 
     impl Source for Fake {
@@ -409,7 +423,10 @@ mod tests {
             Vec::new()
         }
         fn list(&self) -> Result<Vec<SessionSummary>> {
-            Ok(Vec::new())
+            self.listed.clone().ok_or_else(|| crate::Error::Io {
+                path: PathBuf::from("/store"),
+                source: std::io::ErrorKind::PermissionDenied.into(),
+            })
         }
         fn open(&self, _locator: &Locator) -> Result<Transcript> {
             unreachable!("no route here opens a transcript")
@@ -452,8 +469,19 @@ mod tests {
         )
     }
 
+    /// A server whose last poll published `sessions`, as the store still
+    /// lists them.
     fn harness_with(
         script: Option<&'static str>,
+        allow: bool,
+        sessions: Vec<SessionSummary>,
+    ) -> (Arc<App>, Option<Arc<Deliveries>>) {
+        let listed = Some(sessions.clone());
+        app_with(Fake { script, listed }, allow, sessions)
+    }
+
+    fn app_with(
+        store: Fake,
         allow: bool,
         sessions: Vec<SessionSummary>,
     ) -> (Arc<App>, Option<Arc<Deliveries>>) {
@@ -469,7 +497,7 @@ mod tests {
             token: Some(TOKEN.into()),
             host: "golden".into(),
             home: PathBuf::from("/nonexistent-home"),
-            adapters: vec![Box::new(Fake { script })],
+            adapters: vec![Box::new(store)],
             snapshot: rx,
             facts: Arc::default(),
             transcripts: TranscriptCache::default(),
@@ -625,6 +653,28 @@ mod tests {
         assert_eq!(
             body["error"],
             format!("session is open in pid {pid}, which cannot take a message from here")
+        );
+        assert!(
+            deliveries.unwrap().list().is_empty(),
+            "no agent CLI was started"
+        );
+    }
+
+    /// A resume rests on the request-time listing showing no holder: a
+    /// store that cannot list then shows none of the session's subagents
+    /// either, so a row idle at the last poll is refused, not resumed.
+    #[tokio::test]
+    async fn a_session_its_store_cannot_list_now_is_not_resumed() {
+        let store = Fake {
+            script: Some("exit 0"),
+            listed: None,
+        };
+        let (app, deliveries) = app_with(store, true, vec![row("idle-2")]);
+        let (status, body) = post(&app, "idle-2", "hello").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["error"],
+            "cannot tell whether a running agent holds the session, so it is not resumed"
         );
         assert!(
             deliveries.unwrap().list().is_empty(),

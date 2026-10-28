@@ -739,7 +739,6 @@ mod tests {
         };
         Snapshot {
             sessions: vec![live, row("dead-2"), archived, child],
-            withheld: Vec::new(),
             statuses: HashMap::from([(
                 crate::model::SessionKey {
                     origin_id: None,
