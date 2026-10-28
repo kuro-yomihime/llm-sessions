@@ -414,6 +414,43 @@ fn a_parent_whose_subagent_appeared_after_the_scan_is_not_resumed() {
     assert_eq!(get(&server, "/v1/sessions/child-1").0, 404);
 }
 
+/// A held transcript beneath the parent's artifact directory makes the
+/// parent running even when no listing can make a row of it: a child whose
+/// header is still being written, or a subagent's own subagent a directory
+/// deeper. Both appear after the server's scan; neither is resumed over.
+#[test]
+fn a_parent_whose_unlisted_subagent_transcript_is_held_is_not_resumed() {
+    let root = tempfile::tempdir().unwrap();
+    let home = home(root.path());
+    session(&home, "other", "another one");
+    let store = home.join(".omp/agent/sessions/work");
+    parent(&store);
+    let server = server(&home, &["--allow-insert"], "0");
+    assert_eq!(get(&server, &format!("/v1/sessions/{PARENT}")).0, 200);
+    let artifacts = store.join(PARENT_STEM);
+    let nested = artifacts.join("1-FeaturesResearch");
+    fs::create_dir_all(&nested).unwrap();
+    let partial = artifacts.join("2-Scout.jsonl");
+    fs::write(&partial, r#"{"type":"session","id":"#).unwrap();
+    let deeper = nested.join("1-Deeper.jsonl");
+    fs::write(&deeper, header("child-2", "deeper")).unwrap();
+
+    for held in [partial, deeper] {
+        let mut owner = Owner::holding(&[store.join("other.jsonl"), held.clone()]);
+        let (status, body) = post(&server, PARENT, "hello");
+        assert_eq!(status, 409, "{}: {body}", held.display());
+        assert!(
+            owner.0.try_wait().unwrap().is_none(),
+            "the owner still runs"
+        );
+    }
+    assert_eq!(get(&server, "/v1/deliveries").1["deliveries"], json!([]));
+    assert!(
+        !home.join("omp-invocations").exists(),
+        "no agent CLI may resume a parent whose subagent is running"
+    );
+}
+
 #[test]
 fn allow_insert_is_refused_under_read_only_and_without_a_token() {
     let root = tempfile::tempdir().unwrap();

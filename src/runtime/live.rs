@@ -226,6 +226,25 @@ impl Fleet {
             .map(|process| process.pid)
     }
 
+    /// Every process holding a transcript open anywhere beneath `dir`, at
+    /// any depth, by exact descriptor — whether or not any listing could
+    /// make a row of that file. Like [`Self::holders`], `dir` is resolved
+    /// to its physical path too, since `/proc` names held files by theirs.
+    pub fn holders_beneath<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = u32> + 'a {
+        let physical = fs::canonicalize(dir).ok();
+        self.processes
+            .iter()
+            .filter(move |process| {
+                process.open_sessions.iter().any(|open| {
+                    open.starts_with(dir)
+                        || physical
+                            .as_deref()
+                            .is_some_and(|physical| open.starts_with(physical))
+                })
+            })
+            .map(|process| process.pid)
+    }
+
     /// Assign a [`Liveness`] to every session.
     ///
     /// Tier 1 is an exact fd match. Tier 2 is an inference from agent + cwd +

@@ -10,7 +10,7 @@
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -172,10 +172,12 @@ pub fn local_command(
 /// another listed transcript first would leave this one looking free. Every
 /// exact holder is therefore checked on its own: a process with the
 /// session's file, or a subagent transcript under it, open makes the row
-/// running in that process whatever attribution chose. Running, not `Live`:
-/// that process may be writing the other conversation it holds, the one
-/// attribution credited it with, so its hold refuses a resume but is no
-/// proof its pane would type into this session.
+/// running in that process whatever attribution chose. A subagent counts
+/// by path as well as by row, so one no listing shows — its header still
+/// being written, or nested a directory deeper — is no free pass either.
+/// Running, not `Live`: that process may be writing the other conversation
+/// it holds, the one attribution credited it with, so its hold refuses a
+/// resume but is no proof its pane would type into this session.
 pub fn reattribute<'a>(
     session: &SessionSummary,
     scan: impl IntoIterator<Item = &'a SessionSummary>,
@@ -212,6 +214,13 @@ pub fn reattribute<'a>(
 /// The processes holding `session`'s own file open or, when none does, the
 /// processes holding a transcript of one of its subagents (at any depth)
 /// open: the conversation runs wherever any of them is written.
+///
+/// A subagent is found two ways. Any transcript held beneath the session's
+/// artifact directory counts by its path alone, as the SSH idle guard
+/// counts it: a child whose header is not written yet, or one a directory
+/// deeper, is a row in no listing, yet its holder is running the parent.
+/// A row naming the session as its parent counts too, wherever its own
+/// transcript lives.
 fn exact_holders(session: &SessionSummary, rows: &[SessionSummary], fleet: &Fleet) -> Vec<u32> {
     let held = |row: &SessionSummary| match &row.locator {
         Locator::File { path } => fleet.holders(path).collect(),
@@ -220,6 +229,11 @@ fn exact_holders(session: &SessionSummary, rows: &[SessionSummary], fleet: &Flee
     let mut holders: Vec<u32> = held(session);
     if !holders.is_empty() {
         return holders;
+    }
+    if let Locator::File { path } = &session.locator {
+        for dir in artifact_dirs(path) {
+            holders.extend(fleet.holders_beneath(&dir));
+        }
     }
     let mut parents = vec![session.id.as_str()];
     let mut seen = vec![session.id.as_str()];
@@ -235,6 +249,26 @@ fn exact_holders(session: &SessionSummary, rows: &[SessionSummary], fleet: &Flee
         }
     }
     holders
+}
+
+/// The directories `transcript`'s subagents are written beneath: the one
+/// named after it without `.jsonl`, and, when a symlink leads to it, the one
+/// beside the file it leads to. Either may exist; neither has to.
+fn artifact_dirs(transcript: &Path) -> Vec<PathBuf> {
+    if transcript
+        .extension()
+        .is_none_or(|extension| extension != "jsonl")
+    {
+        return Vec::new();
+    }
+    let mut dirs = vec![transcript.with_extension("")];
+    if let Ok(physical) = std::fs::canonicalize(transcript) {
+        let beside = physical.with_extension("");
+        if !dirs.contains(&beside) {
+            dirs.push(beside);
+        }
+    }
+    dirs
 }
 
 /// Where the agent CLI runs: the agent resolves some sessions relative to
@@ -790,6 +824,38 @@ mod tests {
                 pane: false
             })
         );
+    }
+
+    /// A transcript held beneath a session's artifact directory, which no
+    /// row lists, runs the session wherever `/proc` names it from: a parent
+    /// not written yet, listed through a symlinked store, or a transcript
+    /// that is itself a link, with its subagents beside the file it leads to.
+    #[test]
+    fn a_subagent_held_beneath_an_aliased_artifact_directory_is_not_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let store = root.join("store");
+        std::fs::create_dir(&store).unwrap();
+        std::os::unix::fs::symlink(&store, root.join("linked")).unwrap();
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("real.jsonl"), "{}\n").unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("real.jsonl"), store.join("p2.jsonl")).unwrap();
+
+        for (case, listed, artifacts) in [
+            ("pending", root.join("linked/p1.jsonl"), store.join("p1")),
+            ("linked", store.join("p2.jsonl"), elsewhere.join("real")),
+        ] {
+            let held = artifacts.join("1-Scout/1-Deeper.jsonl");
+            std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+            std::fs::write(&held, "").unwrap();
+            let mut parent = session("p");
+            parent.locator = Locator::File { path: listed };
+            let fleet = fleet_with_client(&root.join(case), Some(&[held.to_str().unwrap()]));
+
+            let now = reattribute(&parent, [&parent], &fleet);
+            assert_eq!(now.liveness, Liveness::Probably { pid: 70 }, "{case}");
+        }
     }
 
     /// Resuming needs proof that nothing holds the session; a process table

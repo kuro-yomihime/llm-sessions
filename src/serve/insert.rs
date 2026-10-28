@@ -339,7 +339,9 @@ async fn post_message(
     let target = session.clone();
     let command = tokio::task::spawn_blocking(move || {
         // The kernel first, the disk after: every transcript a process held
-        // when the fleet was read existed by then, so this listing has it.
+        // when the fleet was read existed by then, so this listing has its
+        // row if one can be made of it; a subagent's that cannot is still
+        // found by its path beneath the parent's artifact directory.
         let mut fleet = Fleet::default();
         fleet.refresh();
         let listed = local_scan(&worker.home, &worker.adapters).sessions;
