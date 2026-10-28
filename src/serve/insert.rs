@@ -334,10 +334,11 @@ async fn post_message(
     // subagent's, even one spawned after that scan — nor one whose owners
     // cannot be seen. The listing is every local row, unfiltered: policy
     // decides what a client may see, never which processes hold a
-    // conversation.
+    // conversation. The row routed and delivered is that listing's own, so
+    // a transcript moved since the poll is judged, and run beside, where it
+    // is now.
     let worker = app.clone();
-    let target = session.clone();
-    let command = tokio::task::spawn_blocking(move || {
+    let (target, command) = tokio::task::spawn_blocking(move || {
         // The kernel first, the disk after: every transcript a process held
         // when the fleet was read existed by then, so this listing has its
         // row if one can be made of it; a subagent's that cannot is still
@@ -345,7 +346,7 @@ async fn post_message(
         let mut fleet = Fleet::default();
         fleet.refresh();
         let listed = local_scan(&worker.home, &worker.adapters).sessions;
-        let target = insert::reattribute(&target, &listed, &fleet);
+        let target = insert::reattribute(&session, &listed, &fleet);
         let source = crate::source::find(&worker.adapters, target.source);
         let command = insert::route(&target, source, &fleet, &message)?;
         // A resume rests on the listing showing no holder. One that does
@@ -354,7 +355,7 @@ async fn post_message(
         if target.liveness.pid().is_none() && !listed.iter().any(|row| row.key() == target.key()) {
             return Err(Refusal::Unknown);
         }
-        Ok(command)
+        Ok((target, command))
     })
     .await
     .map_err(|e| ApiError::internal(format!("routing the message panicked: {e}")))?
@@ -368,7 +369,7 @@ async fn post_message(
         };
         ApiError::new(status, refusal.to_string())
     })?;
-    let record = deliveries.start(&session, &command)?;
+    let record = deliveries.start(&target, &command)?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "delivery": record }))))
 }
 
@@ -651,6 +652,61 @@ mod tests {
         let (status, body) = post(&app, "opened-4", "hello").await;
         let _ = owner.kill();
         let _ = owner.wait();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["error"],
+            format!("session is open in pid {pid}, which cannot take a message from here")
+        );
+        assert!(
+            deliveries.unwrap().list().is_empty(),
+            "no agent CLI was started"
+        );
+    }
+
+    /// A transcript moved after the poll — its store bucket renamed — is
+    /// judged where the request-time listing finds it: an agent holding it
+    /// at its new path is refused, not resumed through the poller's stale
+    /// locator, which nothing holds any more.
+    #[tokio::test]
+    async fn a_session_moved_after_the_poll_is_judged_where_it_is_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let old = root.join("work").join("moved-5.jsonl");
+        std::fs::create_dir(root.join("work")).unwrap();
+        std::fs::write(&old, "{}\n").unwrap();
+        let mut polled = row("moved-5");
+        polled.locator = Locator::File { path: old.clone() };
+
+        // After that poll, the bucket is renamed and a `codex` opens the
+        // transcript at its new path.
+        std::fs::rename(root.join("work"), root.join("renamed-work")).unwrap();
+        let path = root.join("renamed-work").join("moved-5.jsonl");
+        let mut listed = polled.clone();
+        listed.locator = Locator::File { path: path.clone() };
+        let store = Fake {
+            script: Some("exit 0"),
+            listed: Some(vec![listed]),
+        };
+        let (app, deliveries) = app_with(store, true, vec![polled]);
+        let mut owner = std::process::Command::new("bash")
+            .args(["-c", r#"exec 3<"$1"; exec -a codex sleep 30"#, "bash"])
+            .arg(&path)
+            .spawn()
+            .unwrap();
+        let pid = owner.id();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(std::fs::read(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|argv| argv.starts_with(b"codex\0"))
+            && std::fs::read_link(format!("/proc/{pid}/fd/3")).is_ok_and(|held| held == path))
+        {
+            assert!(Instant::now() < deadline, "the owner never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let (status, body) = post(&app, "moved-5", "hello").await;
+        let _ = owner.kill();
+        let _ = owner.wait();
+        assert!(!old.exists(), "the polled locator names no file");
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(
             body["error"],

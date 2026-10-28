@@ -168,6 +168,12 @@ pub fn local_command(
 /// existed. A remote row is returned as is; `fleet` knows nothing about
 /// another machine.
 ///
+/// The row judged is the listing's own when it has one: a transcript moved
+/// since the caller's row was read — its store bucket renamed, a symlink
+/// retargeted — is held at the place the listing found it, and a check of
+/// the old locator would see nobody there. Only a row the listing lacks is
+/// judged as the caller had it.
+///
 /// Attribution credits each process with one session, so a process holding
 /// another listed transcript first would leave this one looking free. Every
 /// exact holder is therefore checked on its own: a process with the
@@ -187,12 +193,16 @@ pub fn reattribute<'a>(
         return session.clone();
     }
     let key = session.identity();
-    let mut rows: Vec<SessionSummary> = scan
-        .into_iter()
-        .filter(|row| row.is_local() && row.identity() != key)
-        .cloned()
-        .chain(std::iter::once(session.clone()))
-        .collect();
+    let mut fresh = None;
+    let mut rows: Vec<SessionSummary> = Vec::new();
+    for row in scan.into_iter().filter(|row| row.is_local()) {
+        if row.identity() != key {
+            rows.push(row.clone());
+        } else if fresh.is_none() {
+            fresh = Some(row.clone());
+        }
+    }
+    rows.push(fresh.unwrap_or_else(|| session.clone()));
     // Every claim is recomputed: a stale one would leak into a parent.
     for row in &mut rows {
         row.liveness = Liveness::default();

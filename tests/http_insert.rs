@@ -451,6 +451,36 @@ fn a_parent_whose_unlisted_subagent_transcript_is_held_is_not_resumed() {
     );
 }
 
+/// A session whose store bucket was renamed after the server's scan is
+/// judged where it lies now: the request's own listing finds it in the
+/// renamed bucket, so a process holding it there owns it, though nothing
+/// holds the path the scan recorded, and nothing resumes it.
+#[test]
+fn a_session_moved_after_the_scan_is_judged_at_its_new_path() {
+    let root = tempfile::tempdir().unwrap();
+    let home = home(root.path());
+    let sessions = home.join(".omp/agent/sessions");
+    fs::create_dir_all(sessions.join("work")).unwrap();
+    parent(&sessions.join("work"));
+    let server = server(&home, &["--allow-insert"], "0");
+    assert_eq!(get(&server, &format!("/v1/sessions/{PARENT}")).0, 200);
+    fs::rename(sessions.join("work"), sessions.join("renamed-work")).unwrap();
+    let moved = sessions.join(format!("renamed-work/{PARENT_STEM}.jsonl"));
+    let mut owner = Owner::holding(&[moved]);
+
+    let (status, body) = post(&server, PARENT, "hello");
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        owner.0.try_wait().unwrap().is_none(),
+        "the owner still runs"
+    );
+    assert_eq!(get(&server, "/v1/deliveries").1["deliveries"], json!([]));
+    assert!(
+        !home.join("omp-invocations").exists(),
+        "no agent CLI may resume a session its owner holds at its new path"
+    );
+}
+
 #[test]
 fn allow_insert_is_refused_under_read_only_and_without_a_token() {
     let root = tempfile::tempdir().unwrap();

@@ -295,16 +295,17 @@ curl -H "Authorization: Bearer $LLMS_TOKEN" 'http://host:8787/v1/sessions?q=live
   or typed into its exact-owner OMP tmux pane (never a configured gateway
   harness or SSH), with the TUI's rules (one writer per conversation;
   subagents refused) checked against `/proc` and a fresh listing of its
-  store at request time, by physical path: a session an agent opened
-  since the last scan is not resumed — whichever of several transcripts
-  that process holds it as, or when it holds one of the session's
-  subagents, even one spawned since that scan, one `--source`/`-q`
-  hides, or any transcript beneath its subagent directory that no listing
-  shows yet (a header still being written, a subagent's own subagent) —
-  and neither is one when `/proc` or the store cannot show who holds it
-  (`409`). A process that holds the session beside the conversation it is
-  listed with is refused too, never typed to. It needs `--token` and is
-  refused under `--read-only`.
+  store at request time, by physical path and wherever that listing finds
+  the transcript now (a bucket renamed since the scan is no blind spot):
+  a session an agent opened since the last scan is not resumed — whichever
+  of several transcripts that process holds it as, or when it holds one of
+  the session's subagents, even one spawned since that scan, one
+  `--source`/`-q` hides, or any transcript beneath its subagent directory
+  that no listing shows yet (a header still being written, a subagent's
+  own subagent) — and neither is one when `/proc` or the store cannot show
+  who holds it (`409`). A process that holds the session beside the
+  conversation it is listed with is refused too, never typed to. It needs
+  `--token` and is refused under `--read-only`.
 - A delivery turns `delivered` only after the server has published a scan
   begun after the agent exited, so the transcript read next contains the
   agent's answer; until then it stays `pending`. A second message to a
