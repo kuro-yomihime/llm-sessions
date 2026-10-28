@@ -20,6 +20,9 @@ const REMOTE_FILES_PER_SOURCE: usize = 200;
 /// Bytes read from each remote transcript, matching OMP's own head read: the
 /// header record plus its optional title slot.
 const REMOTE_HEAD_BYTES: usize = 8 * 1024;
+/// Largest index [`index_script`] ships whole, the bound a remote body read
+/// has too; a larger one is announced unread.
+const REMOTE_INDEX_BYTES: u64 = 8 * 1024 * 1024;
 /// Run over SSH on stdin, where a non-login shell may have a restricted PATH.
 const PROBE_SCRIPT: &str = r#"echo "home:$HOME"
 marker="${XDG_STATE_HOME:-$HOME/.local/state}/llm-sessions/origin-id"
@@ -279,6 +282,10 @@ pub(super) struct Scripted {
         std::sync::Mutex<std::collections::VecDeque<std::result::Result<String, String>>>,
     pub(super) calls: std::sync::Mutex<Vec<Vec<String>>>,
     pub(super) scripts: std::sync::Mutex<Vec<String>>,
+    /// Run each stdin script with this machine's `/bin/sh`, as the host
+    /// would, instead of popping a canned reply: the generated script is
+    /// then what the test exercises.
+    pub(super) execute: bool,
 }
 
 impl Host {
@@ -455,6 +462,14 @@ impl Host {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push(script.to_owned());
+                if scripted.execute {
+                    let output = Command::new("/bin/sh")
+                        .args(["-c", script])
+                        .env("PATH", "/usr/bin:/bin")
+                        .output()
+                        .map_err(|e| self.fail(e.to_string()))?;
+                    return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+                }
             }
             return scripted
                 .replies
@@ -546,6 +561,37 @@ fn literal_prefix(glob: &str) -> &str {
 /// longer name the layout (`~/.omp` linked to `store-omp`), and a row's
 /// kind is judged by the layout.
 pub(super) fn files_script(home: &str, agent: &str, globs: &[&str]) -> String {
+    let finds = finds(home, globs, |logical| {
+        format!("F\\t{agent}\\t%p\\t%T@\\t%s\\t{logical}%P\\n")
+    });
+    format!(
+        "{{ {finds}}} | sort -t\"$(printf '\\t')\" -k4 -rn | head -n {REMOTE_FILES_PER_SOURCE} | \
+         while IFS=\"$(printf '\\t')\" read -r tag src path stamp size logical; do \
+         printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$tag\" \"$src\" \"$path\" \"$stamp\" \"$size\" \"$logical\"; \
+         printf 'H\\t%s\\t' \"$path\"; \
+         head -c {REMOTE_HEAD_BYTES} \"$path\" | base64 | tr -d '\\n'; printf '\\n'; done\n"
+    )
+}
+
+/// Emit each index file `globs` match whole, as `X\t<agent>\t<path>\t<base64>`,
+/// from the same physical roots [`files_script`] walks, so an index joins
+/// the transcripts beside it by directory. One over [`REMOTE_INDEX_BYTES`]
+/// is announced with an empty body rather than shipped: the parser then
+/// knows an index exists that it could not read, which is not the same as
+/// an index that classifies nothing.
+pub(super) fn index_script(home: &str, agent: &str, globs: &[&str]) -> String {
+    let finds = finds(home, globs, |_| format!("{agent}\\t%p\\t%s\\n"));
+    format!(
+        "{{ {finds}}} | while IFS=\"$(printf '\\t')\" read -r src path size; do \
+         printf 'X\\t%s\\t%s\\t' \"$src\" \"$path\"; \
+         if [ \"$size\" -le {REMOTE_INDEX_BYTES} ]; then base64 < \"$path\" | tr -d '\\n'; fi; \
+         printf '\\n'; done\n"
+    )
+}
+
+/// One `find` per glob below its physical root, each match printed with
+/// the `-printf` format `record` makes of the glob's logical prefix.
+fn finds(home: &str, globs: &[&str], record: impl Fn(&str) -> String) -> String {
     let mut finds = String::new();
     for glob in globs {
         let prefix = literal_prefix(glob);
@@ -560,7 +606,6 @@ pub(super) fn files_script(home: &str, agent: &str, globs: &[&str]) -> String {
         } else {
             format!("{}/", printf_literal(prefix))
         };
-        let format = format!("F\\t{agent}\\t%p\\t%T@\\t%s\\t{logical}%P\\n");
         // Writing into a `String` cannot fail.
         let _ = write!(
             finds,
@@ -570,16 +615,10 @@ pub(super) fn files_script(home: &str, agent: &str, globs: &[&str]) -> String {
             crate::runtime::resume::shell_quote(root.trim_end_matches('/')),
             crate::runtime::resume::shell_quote(FIND_PATTERN_ESCAPE),
             crate::runtime::resume::shell_quote(&below),
-            crate::runtime::resume::shell_quote(&format),
+            crate::runtime::resume::shell_quote(&record(&logical)),
         );
     }
-    format!(
-        "{{ {finds}}} | sort -t\"$(printf '\\t')\" -k4 -rn | head -n {REMOTE_FILES_PER_SOURCE} | \
-         while IFS=\"$(printf '\\t')\" read -r tag src path stamp size logical; do \
-         printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$tag\" \"$src\" \"$path\" \"$stamp\" \"$size\" \"$logical\"; \
-         printf 'H\\t%s\\t' \"$path\"; \
-         head -c {REMOTE_HEAD_BYTES} \"$path\" | base64 | tr -d '\\n'; printf '\\n'; done\n"
-    )
+    finds
 }
 
 /// `sed` script that backslash-escapes `find -path`'s pattern

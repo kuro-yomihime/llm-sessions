@@ -31,7 +31,9 @@ use std::time::{Duration, Instant};
 use clap::ValueEnum;
 pub use parse::parse_shell_listing;
 use serde::{Deserialize, Serialize};
-use transport::{Probe, files_script, missing_sqlite3_script, open_sql_script, sql_script};
+use transport::{
+    Probe, files_script, index_script, missing_sqlite3_script, open_sql_script, sql_script,
+};
 
 use crate::catalog::scan::Scan;
 use crate::error::{Error, Result};
@@ -1208,6 +1210,15 @@ impl Host {
             if !layout.files.is_empty() {
                 script.push_str(&files_script(&home, agent, layout.files));
             }
+            // Which transcripts are subagents' only the index beside them
+            // says, and a child must never take a message of its own.
+            if src.id() == SourceId::OpenClaw {
+                script.push_str(&index_script(
+                    &home,
+                    agent,
+                    source::openclaw::REMOTE_INDEXES,
+                ));
+            }
             if let Some((db, queries)) = layout.sql {
                 if probe.sqlite3 {
                     script.push_str(&sql_script(&home, agent, db, queries));
@@ -2289,6 +2300,75 @@ mod tests {
                     "refusals {index} and {other} share one wording: {refusal}"
                 );
             }
+        }
+    }
+
+    /// Shell discovery reads `OpenClaw`'s `sessions.json` beside the
+    /// transcripts, as the native listing does: a subagent's transcript is
+    /// listed as one and refused before any `openclaw agent` command is
+    /// built, while the parent beside it stays deliverable. An index that
+    /// cannot be read clears nothing beside it; a directory without one
+    /// classifies nothing.
+    #[test]
+    fn a_shell_listed_openclaw_subagent_is_refused_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        let transcript = |directory: &str, id: &str| {
+            let path = home.join(directory).join(format!("{id}.jsonl"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{{\"type\":\"session\",\"id\":\"{id}\"}}\n")).unwrap();
+        };
+        transcript(".openclaw/agents/main/sessions", "main-id");
+        transcript(".openclaw/agents/main/sessions", "child-id");
+        std::fs::write(
+            home.join(".openclaw/agents/main/sessions/sessions.json"),
+            r#"{"agent:main:main":{"sessionId":"main-id"},"agent:main:subagent:child-key":{"sessionId":"child-id"}}"#,
+        )
+        .unwrap();
+        transcript(".openclaw/agents/torn/sessions", "torn-id");
+        std::fs::write(
+            home.join(".openclaw/agents/torn/sessions/sessions.json"),
+            r#"{"agent:torn:"#,
+        )
+        .unwrap();
+        transcript(".openclaw/sessions", "flat-id");
+
+        let mut host = Host::from_route_hop(&hop(B, "worker"), Path::new("/local"));
+        host.config.sources = vec!["openclaw".into()];
+        host.probe
+            .set(Ok(Probe {
+                home: home.clone(),
+                llm_sessions: None,
+                sqlite3: false,
+                origin_id: B.into(),
+                federation: 0,
+            }))
+            .unwrap();
+        host.scripted = Some(transport::Scripted {
+            execute: true,
+            ..transport::Scripted::default()
+        });
+        let sources = sources();
+        let scan = host
+            .list_with(&sources, &DiscoveryContext::default())
+            .unwrap();
+        let listed = |id: &str| {
+            scan.sessions
+                .iter()
+                .find(|row| row.id == id)
+                .unwrap_or_else(|| panic!("{id} is listed in {:?}", scan.sessions))
+        };
+
+        let child = listed("child-id");
+        assert!(child.subagent, "its index key names a subagent");
+        let refusal = insert_command(child, &sources, "child-message-must-be-refused").unwrap_err();
+        assert!(refusal.contains("subagent"), "{refusal}");
+        let torn = listed("torn-id");
+        assert!(torn.subagent, "an unreadable index clears nothing");
+        assert!(insert_command(torn, &sources, "hi").is_err());
+        for id in ["main-id", "flat-id"] {
+            assert!(!listed(id).subagent, "{id}");
+            assert!(insert_command(listed(id), &sources, "hi").is_ok(), "{id}");
         }
     }
 

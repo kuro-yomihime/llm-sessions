@@ -41,6 +41,40 @@ use crate::storage::sqlite;
 /// Per-agent database file name, under `agents/<id>/agent/`.
 const AGENT_DB: &str = "openclaw-agent.sqlite";
 
+/// The legacy store's per-directory index: session key → entry, the entry
+/// naming its transcript by `sessionId`.
+const INDEX: &str = "sessions.json";
+
+/// Where the shell transport finds the indexes beside the JSONL transcripts
+/// [`OpenClaw::remote_layout`] lists: the same directories, one file each.
+pub(crate) const REMOTE_INDEXES: &[&str] = &[
+    ".openclaw/agents/*/sessions/sessions.json",
+    ".openclaw/sessions/sessions.json",
+];
+
+/// Whether a session key belongs to a subagent run: `agent:<id>:subagent:…`.
+fn is_subagent_key(key: &str) -> bool {
+    key.contains(":subagent:")
+}
+
+/// The `sessionId`s a `sessions.json` index files under a subagent key —
+/// any of its keys, should one id appear under several. `None` when the
+/// bytes are not an index at all, so a caller that cannot read the store
+/// itself knows nothing was established, not that no child exists.
+pub(crate) fn subagent_ids(raw: &[u8]) -> Option<std::collections::HashSet<String>> {
+    let Ok(Value::Object(entries)) = serde_json::from_slice(raw) else {
+        return None;
+    };
+    Some(
+        entries
+            .iter()
+            .filter(|(key, _)| is_subagent_key(key))
+            .filter_map(|(_, entry)| entry.get("sessionId").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
 /// Tier-1 statement: one row per session window that has a transcript.
 ///
 /// The node join matches only the key's *current* window: `entry_json`
@@ -106,10 +140,10 @@ impl OpenClaw {
     /// `list()` and keyed by `sessionId`; entries without a transcript are
     /// ignored, so a stale entry costs nothing.
     fn index(dir: &Path) -> HashMap<String, (String, Value)> {
-        let Ok(raw) = std::fs::read_to_string(dir.join("sessions.json")) else {
+        let Ok(raw) = std::fs::read(dir.join(INDEX)) else {
             return HashMap::new();
         };
-        let Ok(Value::Object(entries)) = serde_json::from_str(&raw) else {
+        let Ok(Value::Object(entries)) = serde_json::from_slice(&raw) else {
             return HashMap::new();
         };
         let mut by_session_id = HashMap::new();
@@ -168,7 +202,7 @@ impl OpenClaw {
                         _ => None,
                     },
                     archived: row.get::<_, Option<i64>>(11)?.is_some(),
-                    subagent: key.contains(":subagent:"),
+                    subagent: is_subagent_key(&key),
                     parent: parent.filter(|parent| parent != &id),
                     ..SessionSummary::new(
                         id.clone(),
@@ -245,7 +279,7 @@ impl OpenClaw {
                     .and_then(Value::as_str)
                     .filter(|dir| !dir.is_empty())
                     .map(PathBuf::from),
-                subagent: indexed.is_some_and(|(key, _)| key.contains(":subagent:")),
+                subagent: indexed.is_some_and(|(key, _)| is_subagent_key(key)),
                 size_bytes: Some(size),
                 ..SessionSummary::new(
                     id.clone(),
@@ -384,7 +418,8 @@ impl Source for OpenClaw {
     }
 
     /// JSONL only: the shell transport takes one database path, and
-    /// `OpenClaw` keeps one per agent.
+    /// `OpenClaw` keeps one per agent. Its [`REMOTE_INDEXES`] travel with
+    /// the listing, so shell discovery knows a subagent as `list` does.
     fn remote_layout(&self) -> RemoteLayout {
         RemoteLayout {
             files: &[

@@ -481,6 +481,65 @@ fn a_session_moved_after_the_scan_is_judged_at_its_new_path() {
     );
 }
 
+/// An `OpenClaw` subagent is known only by its `sessions.json` key, which
+/// names no parent. It is still a child: the gateway never takes a turn
+/// for it, while the session beside it does.
+#[test]
+fn an_openclaw_subagent_known_only_by_its_index_key_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let home = home(root.path());
+    let openclaw = root.path().join("bin/openclaw");
+    fs::write(
+        &openclaw,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/openclaw-invocations\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&openclaw, fs::Permissions::from_mode(0o755)).unwrap();
+    let sessions = home.join(".openclaw/agents/main/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    for id in ["main-id", "child-id"] {
+        fs::write(
+            sessions.join(format!("{id}.jsonl")),
+            format!(
+                "{}\n",
+                json!({"type":"session","version":3,"id":id,"timestamp":"2026-01-01T00:00:00Z","cwd":"/workspace"})
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        sessions.join("sessions.json"),
+        json!({
+            "agent:main:main": {"sessionId": "main-id"},
+            "agent:main:subagent:child-key": {"sessionId": "child-id"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let server = server(&home, &["--allow-insert"], "0");
+
+    let (status, body) = post(&server, "child-id", "child-message-must-be-refused");
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("subagent"),
+        "{body}"
+    );
+    assert_eq!(get(&server, "/v1/deliveries").1["deliveries"], json!([]));
+    assert!(
+        !home.join("openclaw-invocations").exists(),
+        "no gateway turn may be sent to a subagent"
+    );
+
+    let (status, body) = post(&server, "main-id", "hello");
+    assert_eq!(status, 202, "{body}");
+    let id = body["delivery"]["id"].as_u64().unwrap();
+    assert_eq!(settled(&server, id)["state"], "delivered");
+    assert_eq!(
+        fs::read_to_string(home.join("openclaw-invocations")).unwrap(),
+        "agent --session-id main-id --message=hello\n"
+    );
+}
+
 #[test]
 fn allow_insert_is_refused_under_read_only_and_without_a_token() {
     let root = tempfile::tempdir().unwrap();

@@ -1,7 +1,7 @@
 //! The shell transport's records, turned back into rows: framing, bounded
 //! heads, sqlite3 JSON and the base64 that carries them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -23,11 +23,17 @@ struct FileRow {
     head: Option<Vec<u8>>,
 }
 
+/// What one directory's `OpenClaw` index says of the transcripts in it:
+/// the subagents' session ids, or `None` for an index that arrived
+/// unreadable — too large to ship, cut short, not JSON.
+type ChildIndex = Option<HashSet<String>>;
+
 /// Turn the shell transport's records into rows.
 ///
 /// Framing is one record per line:
 /// `F\t<agent>\t<path>\t<mtime>\t<size>\t<logical path>`,
-/// `H\t<path>\t<base64 head>`, `S\t<agent>\t<base64 sqlite3 json>`. Anything
+/// `H\t<path>\t<base64 head>`, `S\t<agent>\t<base64 sqlite3 json>`,
+/// `X\t<agent>\t<index path>\t<base64 index>`. Anything
 /// else is ignored rather than reported: a host may print a warning of its
 /// own, and a warning must not cost the whole listing.
 pub fn parse_shell_listing(
@@ -38,6 +44,7 @@ pub fn parse_shell_listing(
     let mut files: HashMap<String, FileRow> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut sessions: Vec<SessionSummary> = Vec::new();
+    let mut indexes: HashMap<PathBuf, ChildIndex> = HashMap::new();
 
     for line in raw.lines() {
         let mut fields = line.split('\t');
@@ -84,6 +91,21 @@ pub fn parse_shell_listing(
                     row.head = decode_base64(encoded);
                 }
             }
+            Some("X") => {
+                let (Some(agent), Some(path), Some(encoded)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    continue;
+                };
+                let Some(dir) = Path::new(path).parent() else {
+                    continue;
+                };
+                if SourceId::parse(agent) == Some(SourceId::OpenClaw) {
+                    let children =
+                        decode_base64(encoded).and_then(|raw| source::openclaw::subagent_ids(&raw));
+                    indexes.insert(dir.to_path_buf(), children);
+                }
+            }
             Some("S") => {
                 let (Some(agent), Some(encoded)) = (fields.next(), fields.next()) else {
                     continue;
@@ -111,7 +133,7 @@ pub fn parse_shell_listing(
         let Some(row) = files.get(&path) else {
             continue;
         };
-        if let Some(summary) = summary_from_head(row, host, &path) {
+        if let Some(summary) = summary_from_head(row, host, &path, &indexes) {
             sessions.push(summary);
         }
     }
@@ -319,7 +341,12 @@ fn summary_from_sql(
 /// Deliberately generic: this is the declared "less precise" mode, and it
 /// does not reimplement nine schemas. It reads the few field names every
 /// agent happens to agree on and leaves everything else empty.
-fn summary_from_head(row: &FileRow, host: &str, path: &str) -> Option<SessionSummary> {
+fn summary_from_head(
+    row: &FileRow,
+    host: &str,
+    path: &str,
+    indexes: &HashMap<PathBuf, ChildIndex>,
+) -> Option<SessionSummary> {
     let head = row.head.as_deref().unwrap_or_default();
     let records: Vec<Value> = source::head_records(head).collect();
     let field = |keys: &[&str]| -> Option<String> {
@@ -346,15 +373,15 @@ fn summary_from_head(row: &FileRow, host: &str, path: &str) -> Option<SessionSum
     // parent's session file, one level below the bucket. Such a file is a
     // child even when its directory names no parse-able parent: the process
     // holding it is the parent's, so it must never inherit a route of its own.
-    let (subagent, parent) = if row.source == SourceId::Omp && omp_artifact_child(&row.logical) {
-        (
+    let (subagent, parent) = match row.source {
+        SourceId::Omp if omp_artifact_child(&row.logical) => (
             true,
             Path::new(path)
                 .parent()
                 .and_then(source::omp::artifact_parent_id),
-        )
-    } else {
-        (false, None)
+        ),
+        SourceId::OpenClaw => (openclaw_child(indexes, path, id.as_deref()), None),
+        _ => (false, None),
     };
 
     Some(SessionSummary {
@@ -392,6 +419,21 @@ fn omp_artifact_child(logical: &str) -> bool {
     logical
         .strip_prefix(".omp/agent/sessions/")
         .is_some_and(|below| below.split('/').filter(|part| !part.is_empty()).count() > 2)
+}
+
+/// Whether an `OpenClaw` transcript is a subagent's, by the `sessions.json`
+/// beside it — the index `OpenClaw::list` reads. The index names a
+/// transcript by file stem; the head's own id is checked as well. An index
+/// that arrived unreadable clears nothing beside it, so every transcript
+/// there is taken for a child: never a delivery target. No index at all
+/// classifies nothing, exactly as natively.
+fn openclaw_child(indexes: &HashMap<PathBuf, ChildIndex>, path: &str, id: Option<&str>) -> bool {
+    let Some(index) = Path::new(path).parent().and_then(|dir| indexes.get(dir)) else {
+        return false;
+    };
+    index.as_ref().is_none_or(|children| {
+        children.contains(&stem(path)) || id.is_some_and(|id| children.contains(id))
+    })
 }
 
 fn stem(path: &str) -> String {

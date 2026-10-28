@@ -163,7 +163,12 @@ pub fn scan_with(
     // Measured here: a running `omp` held three `<Task>.jsonl` children whose
     // parent had no file, and the whole instance was therefore invisible in
     // every list — including the fleet view, which is about processes. A row
-    // with no parent in the scan has nothing to nest under.
+    // whose named parent is not in the scan has nothing to nest under.
+    //
+    // A child that names no parent was orphaned from nothing: its source
+    // knows it for a subagent without saying whose (an `OpenClaw` index key),
+    // and surfacing it would also make it a delivery target of its own. It
+    // stays a child.
     let present: HashSet<SessionKey> = sessions
         .iter()
         .filter(|session| !session.subagent && (session.origin_id.is_some() || session.is_local()))
@@ -171,14 +176,14 @@ pub fn scan_with(
         .collect();
     for session in &mut sessions {
         let orphan = session.subagent
-            && (session.origin_id.is_none() && !session.is_local()
-                || session.parent.as_ref().is_none_or(|id| {
-                    !present.contains(&SessionKey {
+            && session.parent.as_ref().is_some_and(|id| {
+                session.origin_id.is_none() && !session.is_local()
+                    || !present.contains(&SessionKey {
                         origin_id: session.origin_id.clone(),
                         source: session.source,
                         id: id.clone(),
                     })
-                }));
+            });
         if orphan {
             session.subagent = false;
             session.parent = None;
@@ -300,6 +305,7 @@ mod tests {
             row("parent", None, false),
             row("kept-child", Some("parent"), true),
             row("orphan", Some("vanished"), true),
+            row("unnamed-child", None, true),
         ]))];
         let scan = scan_with(&sources, None, None);
         let of = |id: &str| {
@@ -316,6 +322,10 @@ mod tests {
             "a child whose parent is listed stays a child"
         );
         assert_eq!(of("kept-child").parent.as_deref(), Some("parent"));
+        assert!(
+            of("unnamed-child").subagent,
+            "a child naming no parent was orphaned from nothing; it is never a session of its own"
+        );
     }
 
     /// A remote path has no meaning on this machine: resolving it would
