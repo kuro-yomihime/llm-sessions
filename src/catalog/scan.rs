@@ -165,10 +165,16 @@ pub fn scan_with(
     // every list — including the fleet view, which is about processes. A row
     // whose named parent is not in the scan has nothing to nest under.
     //
+    // That rule is for rows whose subagent standing is inferred from the
+    // parent's presence. `OpenClaw` knows a child by its own `:subagent:`
+    // session key and resolves the parent from the store's session metadata,
+    // which may name a window that has no transcript and so no row. Its
+    // classification is a fact about the child, not about the listing: it
+    // stays a child, keeping the parent it named. Surfacing it would also
+    // make it a delivery target of its own.
+    //
     // A child that names no parent was orphaned from nothing: its source
-    // knows it for a subagent without saying whose (an `OpenClaw` index key),
-    // and surfacing it would also make it a delivery target of its own. It
-    // stays a child.
+    // knows it for a subagent without saying whose, and it stays a child.
     let present: HashSet<SessionKey> = sessions
         .iter()
         .filter(|session| !session.subagent && (session.origin_id.is_some() || session.is_local()))
@@ -176,6 +182,7 @@ pub fn scan_with(
         .collect();
     for session in &mut sessions {
         let orphan = session.subagent
+            && session.source != SourceId::OpenClaw
             && session.parent.as_ref().is_some_and(|id| {
                 session.origin_id.is_none() && !session.is_local()
                     || !present.contains(&SessionKey {

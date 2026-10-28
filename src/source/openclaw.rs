@@ -989,6 +989,36 @@ mod tests {
         assert_eq!(child.usage, None, "an empty entry claims no usage");
     }
 
+    /// The child's `:subagent:` key and the store's node metadata establish
+    /// the lineage even when the parent window has no transcript and is
+    /// therefore not listed. The scan must neither surface the child as a
+    /// session of its own nor drop the parent it names.
+    #[test]
+    fn a_child_whose_parent_has_no_transcript_stays_a_child_of_that_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = live_db(dir.path());
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "DELETE FROM transcript_events WHERE session_id = ?1",
+                params![MAIN],
+            )
+            .unwrap();
+
+        let sources: Vec<Box<dyn Source>> = vec![Box::new(store(dir.path()))];
+        let scan = crate::catalog::scan::scan_with(&sources, None, None);
+        assert!(scan.failures.is_empty(), "{:?}", scan.failures);
+        let [child] = scan.sessions.as_slice() else {
+            panic!("only the child has a transcript: {:?}", scan.sessions);
+        };
+        assert_eq!(child.id, CHILD);
+        assert!(
+            child.subagent,
+            "a :subagent: key is a child regardless of the listing"
+        );
+        assert_eq!(child.parent.as_deref(), Some(MAIN));
+    }
+
     #[test]
     fn a_sqlite_session_opens_along_its_active_branch() {
         let dir = tempfile::tempdir().unwrap();
