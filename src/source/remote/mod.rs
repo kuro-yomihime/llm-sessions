@@ -2303,41 +2303,25 @@ mod tests {
         }
     }
 
-    /// Shell discovery reads `OpenClaw`'s `sessions.json` beside the
-    /// transcripts, as the native listing does: a subagent's transcript is
-    /// listed as one and refused before any `openclaw agent` command is
-    /// built, while the parent beside it stays deliverable. An index that
-    /// cannot be read clears nothing beside it; a directory without one
-    /// classifies nothing.
-    #[test]
-    fn a_shell_listed_openclaw_subagent_is_refused_delivery() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = std::fs::canonicalize(dir.path()).unwrap();
-        let transcript = |directory: &str, id: &str| {
-            let path = home.join(directory).join(format!("{id}.jsonl"));
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, format!("{{\"type\":\"session\",\"id\":\"{id}\"}}\n")).unwrap();
-        };
-        transcript(".openclaw/agents/main/sessions", "main-id");
-        transcript(".openclaw/agents/main/sessions", "child-id");
-        std::fs::write(
-            home.join(".openclaw/agents/main/sessions/sessions.json"),
-            r#"{"agent:main:main":{"sessionId":"main-id"},"agent:main:subagent:child-key":{"sessionId":"child-id"}}"#,
-        )
-        .unwrap();
-        transcript(".openclaw/agents/torn/sessions", "torn-id");
-        std::fs::write(
-            home.join(".openclaw/agents/torn/sessions/sessions.json"),
-            r#"{"agent:torn:"#,
-        )
-        .unwrap();
-        transcript(".openclaw/sessions", "flat-id");
+    /// The index naming `main-id` the main session and `child-id` a
+    /// subagent, as `OpenClaw` writes it.
+    const OPENCLAW_INDEX: &str = r#"{"agent:main:main":{"sessionId":"main-id"},"agent:main:subagent:child-key":{"sessionId":"child-id"}}"#;
 
+    /// Write an `OpenClaw` transcript header for `id` under `home/directory`.
+    fn openclaw_transcript(home: &Path, directory: &str, id: &str) {
+        let path = home.join(directory).join(format!("{id}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("{{\"type\":\"session\",\"id\":\"{id}\"}}\n")).unwrap();
+    }
+
+    /// List `home`'s `OpenClaw` store as a shell-only host would: the
+    /// production discovery script run by this machine's `/bin/sh`.
+    fn shell_listed_openclaw(home: &Path, sources: &[Box<dyn Source>]) -> Vec<SessionSummary> {
         let mut host = Host::from_route_hop(&hop(B, "worker"), Path::new("/local"));
         host.config.sources = vec!["openclaw".into()];
         host.probe
             .set(Ok(Probe {
-                home: home.clone(),
+                home: home.to_path_buf(),
                 llm_sessions: None,
                 sqlite3: false,
                 origin_id: B.into(),
@@ -2348,27 +2332,55 @@ mod tests {
             execute: true,
             ..transport::Scripted::default()
         });
-        let sources = sources();
-        let scan = host
-            .list_with(&sources, &DiscoveryContext::default())
-            .unwrap();
-        let listed = |id: &str| {
-            scan.sessions
-                .iter()
-                .find(|row| row.id == id)
-                .unwrap_or_else(|| panic!("{id} is listed in {:?}", scan.sessions))
-        };
+        host.list_with(sources, &DiscoveryContext::default())
+            .unwrap()
+            .sessions
+    }
 
-        let child = listed("child-id");
+    fn listed<'a>(rows: &'a [SessionSummary], id: &str) -> &'a SessionSummary {
+        rows.iter()
+            .find(|row| row.id == id)
+            .unwrap_or_else(|| panic!("{id} is listed in {rows:?}"))
+    }
+
+    /// Shell discovery reads `OpenClaw`'s `sessions.json` beside the
+    /// transcripts, as the native listing does: a subagent's transcript is
+    /// listed as one and refused before any `openclaw agent` command is
+    /// built, while the parent beside it stays deliverable. An index that
+    /// cannot be read clears nothing beside it; a directory without one
+    /// classifies nothing.
+    #[test]
+    fn a_shell_listed_openclaw_subagent_is_refused_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        openclaw_transcript(&home, ".openclaw/agents/main/sessions", "main-id");
+        openclaw_transcript(&home, ".openclaw/agents/main/sessions", "child-id");
+        std::fs::write(
+            home.join(".openclaw/agents/main/sessions/sessions.json"),
+            OPENCLAW_INDEX,
+        )
+        .unwrap();
+        openclaw_transcript(&home, ".openclaw/agents/torn/sessions", "torn-id");
+        std::fs::write(
+            home.join(".openclaw/agents/torn/sessions/sessions.json"),
+            r#"{"agent:torn:"#,
+        )
+        .unwrap();
+        openclaw_transcript(&home, ".openclaw/sessions", "flat-id");
+
+        let sources = sources();
+        let rows = shell_listed_openclaw(&home, &sources);
+        let child = listed(&rows, "child-id");
         assert!(child.subagent, "its index key names a subagent");
         let refusal = insert_command(child, &sources, "child-message-must-be-refused").unwrap_err();
         assert!(refusal.contains("subagent"), "{refusal}");
-        let torn = listed("torn-id");
+        let torn = listed(&rows, "torn-id");
         assert!(torn.subagent, "an unreadable index clears nothing");
         assert!(insert_command(torn, &sources, "hi").is_err());
         for id in ["main-id", "flat-id"] {
-            assert!(!listed(id).subagent, "{id}");
-            assert!(insert_command(listed(id), &sources, "hi").is_ok(), "{id}");
+            let row = listed(&rows, id);
+            assert!(!row.subagent, "{id}");
+            assert!(insert_command(row, &sources, "hi").is_ok(), "{id}");
         }
     }
 
@@ -2381,65 +2393,32 @@ mod tests {
     fn a_shell_listed_openclaw_subagent_behind_a_symlinked_index_is_refused_delivery() {
         let dir = tempfile::tempdir().unwrap();
         let home = std::fs::canonicalize(dir.path()).unwrap();
-        let transcript = |directory: &str, id: &str| {
-            let path = home.join(directory).join(format!("{id}.jsonl"));
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, format!("{{\"type\":\"session\",\"id\":\"{id}\"}}\n")).unwrap();
-        };
-        transcript(".openclaw/agents/main/sessions", "main-id");
-        transcript(".openclaw/agents/main/sessions", "child-id");
+        openclaw_transcript(&home, ".openclaw/agents/main/sessions", "main-id");
+        openclaw_transcript(&home, ".openclaw/agents/main/sessions", "child-id");
         let target = home.join("index-elsewhere.json");
-        std::fs::write(
-            &target,
-            r#"{"agent:main:main":{"sessionId":"main-id"},"agent:main:subagent:child-key":{"sessionId":"child-id"}}"#,
-        )
-        .unwrap();
+        std::fs::write(&target, OPENCLAW_INDEX).unwrap();
         std::os::unix::fs::symlink(
             &target,
             home.join(".openclaw/agents/main/sessions/sessions.json"),
         )
         .unwrap();
-        transcript(".openclaw/agents/dangling/sessions", "dangling-id");
+        openclaw_transcript(&home, ".openclaw/agents/dangling/sessions", "dangling-id");
         std::os::unix::fs::symlink(
             home.join("missing.json"),
             home.join(".openclaw/agents/dangling/sessions/sessions.json"),
         )
         .unwrap();
 
-        let mut host = Host::from_route_hop(&hop(B, "worker"), Path::new("/local"));
-        host.config.sources = vec!["openclaw".into()];
-        host.probe
-            .set(Ok(Probe {
-                home: home.clone(),
-                llm_sessions: None,
-                sqlite3: false,
-                origin_id: B.into(),
-                federation: 0,
-            }))
-            .unwrap();
-        host.scripted = Some(transport::Scripted {
-            execute: true,
-            ..transport::Scripted::default()
-        });
         let sources = sources();
-        let scan = host
-            .list_with(&sources, &DiscoveryContext::default())
-            .unwrap();
-        let listed = |id: &str| {
-            scan.sessions
-                .iter()
-                .find(|row| row.id == id)
-                .unwrap_or_else(|| panic!("{id} is listed in {:?}", scan.sessions))
-        };
-
-        let child = listed("child-id");
+        let rows = shell_listed_openclaw(&home, &sources);
+        let child = listed(&rows, "child-id");
         assert!(child.subagent, "the linked index names a subagent");
         let refusal = insert_command(child, &sources, "child-message-must-be-refused").unwrap_err();
         assert!(refusal.contains("subagent"), "{refusal}");
-        let dangling = listed("dangling-id");
+        let dangling = listed(&rows, "dangling-id");
         assert!(dangling.subagent, "a dangling index link clears nothing");
         assert!(insert_command(dangling, &sources, "hi").is_err());
-        let main = listed("main-id");
+        let main = listed(&rows, "main-id");
         assert!(!main.subagent);
         assert!(insert_command(main, &sources, "hi").is_ok());
     }
