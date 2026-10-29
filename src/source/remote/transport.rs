@@ -845,27 +845,11 @@ fi
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let script = format!(
-            "{}{OWNER_INVENTORY_SCRIPT}",
-            files_script(
-                home.to_str().unwrap(),
-                "omp",
-                &[
-                    ".omp/agent/sessions/*/*.jsonl",
-                    ".omp/agent/sessions/*/*/*.jsonl"
-                ]
-            )
-        );
-        let output = Command::new("/bin/sh")
-            .args(["-c", &script])
-            .env("PATH", "/usr/bin:/bin")
-            .output()
-            .unwrap();
+        let script = format!("{}{OWNER_INVENTORY_SCRIPT}", omp_files_script(&home));
+        let raw = sh(&script);
         let pid = agent.id();
         let _ = agent.kill();
         let _ = agent.wait();
-        assert!(output.status.success(), "{output:?}");
-        let raw = String::from_utf8(output.stdout).unwrap();
         let mut rows =
             super::super::parse::parse_shell_listing(&raw, "h", &std::collections::HashMap::new());
         for row in &mut rows {
@@ -885,24 +869,30 @@ fi
         );
     }
 
-    /// Run the production OMP listing script against `home`, as a shell-only
-    /// host would, and parse its records.
-    fn shell_listed_omp(home: &std::path::Path) -> Vec<crate::model::SessionSummary> {
-        let script = files_script(
-            home.to_str().unwrap(),
-            "omp",
-            &[
-                ".omp/agent/sessions/*/*.jsonl",
-                ".omp/agent/sessions/*/*/*.jsonl",
-            ],
-        );
+    /// The production OMP listing script for `home`, globs and all, as
+    /// shell discovery builds it.
+    fn omp_files_script(home: &std::path::Path) -> String {
+        use crate::source::Source;
+        let layout = crate::source::omp::Omp::new(home).remote_layout();
+        files_script(home.to_str().unwrap(), "omp", layout.files)
+    }
+
+    /// Run `script` with this machine's `/bin/sh`, as a shell-only host
+    /// would, and return what it printed.
+    fn sh(script: &str) -> String {
         let output = Command::new("/bin/sh")
-            .args(["-c", &script])
+            .args(["-c", script])
             .env("PATH", "/usr/bin:/bin")
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        let raw = String::from_utf8(output.stdout).unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Run the production OMP listing script against `home` and parse its
+    /// records.
+    fn shell_listed_omp(home: &std::path::Path) -> Vec<crate::model::SessionSummary> {
+        let raw = sh(&omp_files_script(home));
         super::super::parse::parse_shell_listing(&raw, "h", &std::collections::HashMap::new())
     }
 
