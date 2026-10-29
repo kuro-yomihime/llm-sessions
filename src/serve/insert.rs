@@ -605,6 +605,19 @@ mod tests {
             let error = answer["error"].as_str().unwrap();
             assert!(error.contains(expected), "{body}: {error}");
         }
+        let oversized = json!({ "message": "x".repeat(MAX_BODY) }).to_string();
+        let (status, answer) = send(
+            &app,
+            Method::POST,
+            "/v1/sessions/idle-2/messages",
+            &oversized,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            answer["error"],
+            format!("message body over {MAX_BODY} bytes")
+        );
         let (status, _) = post(&app, "nope", "hello").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(deliveries.unwrap().list().is_empty());
@@ -626,6 +639,38 @@ mod tests {
         assert_eq!(body["error"], "insert mode does not support codex yet");
     }
 
+    /// A `codex` holding a transcript open, killed when dropped.
+    struct Holder(std::process::Child);
+
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Start a `codex` that opens `path` and keeps it, once `/proc` shows
+    /// both its name and the descriptor.
+    async fn codex_holding(path: &std::path::Path) -> Holder {
+        let owner = Holder(
+            std::process::Command::new("bash")
+                .args(["-c", r#"exec 3<"$1"; exec -a codex sleep 30"#, "bash"])
+                .arg(path)
+                .spawn()
+                .unwrap(),
+        );
+        let pid = owner.0.id();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(std::fs::read(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|argv| argv.starts_with(b"codex\0"))
+            && std::fs::read_link(format!("/proc/{pid}/fd/3")).is_ok_and(|held| held == path))
+        {
+            assert!(Instant::now() < deadline, "the owner never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        owner
+    }
+
     /// A row idle at the last poll whose session an agent opened since is
     /// refused, not resumed: the request reattributes it against the
     /// kernel instead of trusting the poller's liveness.
@@ -641,24 +686,11 @@ mod tests {
         let (app, deliveries) = harness_with(Some("exit 0"), true, vec![idle]);
 
         // After that poll, a `codex` opens the transcript and keeps it.
-        let mut owner = std::process::Command::new("bash")
-            .args(["-c", r#"exec 3<"$1"; exec -a codex sleep 30"#, "bash"])
-            .arg(&path)
-            .spawn()
-            .unwrap();
-        let pid = owner.id();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !(std::fs::read(format!("/proc/{pid}/cmdline"))
-            .is_ok_and(|argv| argv.starts_with(b"codex\0"))
-            && std::fs::read_link(format!("/proc/{pid}/fd/3")).is_ok_and(|held| held == path))
-        {
-            assert!(Instant::now() < deadline, "the owner never started");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let owner = codex_holding(&path).await;
+        let pid = owner.0.id();
 
         let (status, body) = post(&app, "opened-4", "hello").await;
-        let _ = owner.kill();
-        let _ = owner.wait();
+        drop(owner);
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(
             body["error"],
@@ -695,24 +727,11 @@ mod tests {
             listed: Some(vec![listed]),
         };
         let (app, deliveries) = app_with(store, true, vec![polled]);
-        let mut owner = std::process::Command::new("bash")
-            .args(["-c", r#"exec 3<"$1"; exec -a codex sleep 30"#, "bash"])
-            .arg(&path)
-            .spawn()
-            .unwrap();
-        let pid = owner.id();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !(std::fs::read(format!("/proc/{pid}/cmdline"))
-            .is_ok_and(|argv| argv.starts_with(b"codex\0"))
-            && std::fs::read_link(format!("/proc/{pid}/fd/3")).is_ok_and(|held| held == path))
-        {
-            assert!(Instant::now() < deadline, "the owner never started");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let owner = codex_holding(&path).await;
+        let pid = owner.0.id();
 
         let (status, body) = post(&app, "moved-5", "hello").await;
-        let _ = owner.kill();
-        let _ = owner.wait();
+        drop(owner);
         assert!(!old.exists(), "the polled locator names no file");
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(
