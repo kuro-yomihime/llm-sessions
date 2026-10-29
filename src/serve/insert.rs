@@ -141,7 +141,12 @@ impl Registry {
     }
 }
 
-/// Every delivery this server started, pending ones first to finish.
+/// A delivery whose agent has exited: its id and the agent's outcome, the
+/// last line it printed when it failed.
+type Exited = (u64, Result<(), String>);
+
+/// Every delivery this server started, oldest first. Finished ones beyond
+/// [`RETAINED`] are dropped, pending ones never.
 #[derive(Default)]
 pub(super) struct Deliveries {
     registry: Mutex<Registry>,
@@ -191,7 +196,7 @@ impl Deliveries {
     /// Take the outcome of every agent that has exited. The records stay
     /// `pending` until [`Self::settle`]: a second message to that session
     /// is still refused while the turn it wrote is not yet scanned.
-    fn reap(&self) -> Vec<(u64, Result<(), String>)> {
+    fn reap(&self) -> Vec<Exited> {
         let mut registry = lock(&self.registry);
         let mut done = Vec::new();
         for record in &mut registry.records {
@@ -205,7 +210,7 @@ impl Deliveries {
 
     /// Mark reaped deliveries done, once the scan that shows their turns
     /// is published.
-    fn settle(&self, done: Vec<(u64, Result<(), String>)>) {
+    fn settle(&self, done: Vec<Exited>) {
         let now = OffsetDateTime::now_utc();
         let mut registry = lock(&self.registry);
         for (id, outcome) in done {
@@ -290,7 +295,9 @@ async fn reap_every(
     }
 }
 
-fn registry(app: &App) -> Result<&Deliveries, ApiError> {
+/// The registry behind the routes. They are mounted only with
+/// `--allow-insert`, so a miss here is a route that does not exist.
+fn deliveries_of(app: &App) -> Result<&Deliveries, ApiError> {
     app.deliveries
         .as_deref()
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such route"))
@@ -309,7 +316,7 @@ async fn post_message(
     Query(params): Query<SessionQuery>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let deliveries = registry(&app)?;
+    let deliveries = deliveries_of(&app)?;
     let (origin, source) = qualifiers(&params)?;
     if body.len() > MAX_BODY {
         return Err(ApiError::new(
@@ -374,7 +381,7 @@ async fn post_message(
 }
 
 async fn deliveries(State(app): State<Arc<App>>) -> Result<Json<Value>, ApiError> {
-    let deliveries = registry(&app)?;
+    let deliveries = deliveries_of(&app)?;
     Ok(Json(json!({ "deliveries": deliveries.list() })))
 }
 
@@ -382,7 +389,7 @@ async fn delivery(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let deliveries = registry(&app)?;
+    let deliveries = deliveries_of(&app)?;
     let id: u64 = id
         .parse()
         .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "no such delivery"))?;
@@ -547,7 +554,7 @@ mod tests {
     }
 
     /// Poll the registry the way the reaper does until the agent exits.
-    fn exited(deliveries: &Deliveries) -> Vec<(u64, std::result::Result<(), String>)> {
+    fn exited(deliveries: &Deliveries) -> Vec<Exited> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let done = deliveries.reap();
