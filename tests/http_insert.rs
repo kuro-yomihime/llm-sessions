@@ -53,13 +53,29 @@ fn home(root: &Path) -> PathBuf {
     home
 }
 
+/// The OMP store bucket every fixture session lives in.
+fn store(home: &Path) -> PathBuf {
+    home.join(".omp/agent/sessions/work")
+}
+
+/// An OMP session header recording `/workspace`.
+fn header(id: &str, title: &str) -> String {
+    format!(
+        "{}\n",
+        json!({"type":"session","version":3,"id":id,"timestamp":"2026-01-01T00:00:00Z","cwd":"/workspace","title":title})
+    )
+}
+
+/// Write session `id` into [`store`]: its header and one user turn, `title`.
 fn session(home: &Path, id: &str, title: &str) {
-    let store = home.join(".omp/agent/sessions/work");
+    let store = store(home);
     fs::create_dir_all(&store).unwrap();
-    fs::write(store.join(format!("{id}.jsonl")), format!("{}\n{}\n",
-        json!({"type":"session","version":3,"id":id,"timestamp":"2026-01-01T00:00:00Z","cwd":"/workspace","title":title}),
-        json!({"type":"message","id":"m1","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":title}]}})
-    )).unwrap();
+    let turn = json!({"type":"message","id":"m1","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":title}]}});
+    fs::write(
+        store.join(format!("{id}.jsonl")),
+        format!("{}{turn}\n", header(id, title)),
+    )
+    .unwrap();
 }
 
 fn command(home: &Path) -> Command {
@@ -185,6 +201,14 @@ fn texts(transcript: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The server started no delivery and the fake `agent` (`omp`, `openclaw`)
+/// never ran: it logs every invocation to `$HOME/<agent>-invocations`.
+fn assert_nothing_sent(server: &Server, home: &Path, agent: &str) {
+    assert_eq!(get(server, "/v1/deliveries").1["deliveries"], json!([]));
+    let log = home.join(format!("{agent}-invocations"));
+    assert!(!log.exists(), "{agent} ran: {:?}", fs::read_to_string(&log));
+}
+
 #[test]
 fn a_message_reaches_the_agent_and_its_answer_is_readable_on_delivered() {
     let root = tempfile::tempdir().unwrap();
@@ -305,12 +329,12 @@ fn a_session_its_owner_holds_second_is_not_resumed() {
     session(&home, "target", "first question");
     let server = server(&home, &["--allow-insert"], "0");
     // Opened after the server's scan, so only the request-time check sees it.
-    let store = home.join(".omp/agent/sessions/work");
+    let store = store(&home);
     let _owner = Owner::holding(&[store.join("other.jsonl"), store.join("target.jsonl")]);
 
     let (status, body) = post(&server, "target", "hello");
     assert_eq!(status, 409, "{body}");
-    assert_eq!(get(&server, "/v1/deliveries").1["deliveries"], json!([]));
+    assert_nothing_sent(&server, &home, "omp");
     let (_, transcript) = get(&server, "/v1/sessions/target/transcript");
     assert_eq!(texts(&transcript), ["first question"]);
 }
@@ -319,14 +343,6 @@ fn a_session_its_owner_holds_second_is_not_resumed() {
 /// subagents' artifact directory with.
 const PARENT: &str = "019e883b-9f77-7000-9e36-27694c4ef2a9";
 const PARENT_STEM: &str = "2026-06-02T12-07-49-367Z_019e883b-9f77-7000-9e36-27694c4ef2a9";
-
-/// An OMP session header recording `/workspace`.
-fn header(id: &str, title: &str) -> String {
-    format!(
-        "{}\n",
-        json!({"type":"session","version":3,"id":id,"timestamp":"2026-01-01T00:00:00Z","cwd":"/workspace","title":title})
-    )
-}
 
 /// Write `PARENT`'s transcript into `store`.
 fn parent(store: &Path) {
@@ -354,7 +370,7 @@ fn a_parent_whose_hidden_subagent_is_held_second_is_not_resumed() {
     let root = tempfile::tempdir().unwrap();
     let home = home(root.path());
     session(&home, "other", "another one");
-    let store = home.join(".omp/agent/sessions/work");
+    let store = store(&home);
     parent(&store);
     let child = subagent(&store);
     let query = format!("id:{PARENT}");
@@ -374,11 +390,7 @@ fn a_parent_whose_hidden_subagent_is_held_second_is_not_resumed() {
 
     let (status, body) = post(&server, PARENT, "hello");
     assert_eq!(status, 409, "{body}");
-    assert_eq!(get(&server, "/v1/deliveries").1["deliveries"], json!([]));
-    assert!(
-        !home.join("omp-invocations").exists(),
-        "no agent CLI may resume a parent whose subagent is running"
-    );
+    assert_nothing_sent(&server, &home, "omp");
 }
 
 /// A subagent spawned after the server's last scan is the parent's all the
@@ -390,7 +402,7 @@ fn a_parent_whose_subagent_appeared_after_the_scan_is_not_resumed() {
     let root = tempfile::tempdir().unwrap();
     let home = home(root.path());
     session(&home, "other", "another one");
-    let store = home.join(".omp/agent/sessions/work");
+    let store = store(&home);
     parent(&store);
     let server = server(&home, &["--allow-insert"], "0");
     // The server's scan lists the parent, and no subagent yet.
@@ -405,11 +417,7 @@ fn a_parent_whose_subagent_appeared_after_the_scan_is_not_resumed() {
         owner.0.try_wait().unwrap().is_none(),
         "the owner still runs"
     );
-    assert_eq!(get(&server, "/v1/deliveries").1["deliveries"], json!([]));
-    assert!(
-        !home.join("omp-invocations").exists(),
-        "no agent CLI may resume a parent whose subagent is running"
-    );
+    assert_nothing_sent(&server, &home, "omp");
     // Still the poller's scan: only the request listed the store afresh.
     assert_eq!(get(&server, "/v1/sessions/child-1").0, 404);
 }
@@ -423,7 +431,7 @@ fn a_parent_whose_unlisted_subagent_transcript_is_held_is_not_resumed() {
     let root = tempfile::tempdir().unwrap();
     let home = home(root.path());
     session(&home, "other", "another one");
-    let store = home.join(".omp/agent/sessions/work");
+    let store = store(&home);
     parent(&store);
     let server = server(&home, &["--allow-insert"], "0");
     assert_eq!(get(&server, &format!("/v1/sessions/{PARENT}")).0, 200);
@@ -444,11 +452,7 @@ fn a_parent_whose_unlisted_subagent_transcript_is_held_is_not_resumed() {
             "the owner still runs"
         );
     }
-    assert_eq!(get(&server, "/v1/deliveries").1["deliveries"], json!([]));
-    assert!(
-        !home.join("omp-invocations").exists(),
-        "no agent CLI may resume a parent whose subagent is running"
-    );
+    assert_nothing_sent(&server, &home, "omp");
 }
 
 /// A session whose store bucket was renamed after the server's scan is
@@ -459,13 +463,14 @@ fn a_parent_whose_unlisted_subagent_transcript_is_held_is_not_resumed() {
 fn a_session_moved_after_the_scan_is_judged_at_its_new_path() {
     let root = tempfile::tempdir().unwrap();
     let home = home(root.path());
-    let sessions = home.join(".omp/agent/sessions");
-    fs::create_dir_all(sessions.join("work")).unwrap();
-    parent(&sessions.join("work"));
+    let bucket = store(&home);
+    fs::create_dir_all(&bucket).unwrap();
+    parent(&bucket);
     let server = server(&home, &["--allow-insert"], "0");
     assert_eq!(get(&server, &format!("/v1/sessions/{PARENT}")).0, 200);
-    fs::rename(sessions.join("work"), sessions.join("renamed-work")).unwrap();
-    let moved = sessions.join(format!("renamed-work/{PARENT_STEM}.jsonl"));
+    let renamed = bucket.with_file_name("renamed-work");
+    fs::rename(&bucket, &renamed).unwrap();
+    let moved = renamed.join(format!("{PARENT_STEM}.jsonl"));
     let mut owner = Owner::holding(&[moved]);
 
     let (status, body) = post(&server, PARENT, "hello");
@@ -474,11 +479,7 @@ fn a_session_moved_after_the_scan_is_judged_at_its_new_path() {
         owner.0.try_wait().unwrap().is_none(),
         "the owner still runs"
     );
-    assert_eq!(get(&server, "/v1/deliveries").1["deliveries"], json!([]));
-    assert!(
-        !home.join("omp-invocations").exists(),
-        "no agent CLI may resume a session its owner holds at its new path"
-    );
+    assert_nothing_sent(&server, &home, "omp");
 }
 
 /// An `OpenClaw` subagent is known only by its `sessions.json` key, which
@@ -524,11 +525,7 @@ fn an_openclaw_subagent_known_only_by_its_index_key_is_refused() {
         body["error"].as_str().unwrap().contains("subagent"),
         "{body}"
     );
-    assert_eq!(get(&server, "/v1/deliveries").1["deliveries"], json!([]));
-    assert!(
-        !home.join("openclaw-invocations").exists(),
-        "no gateway turn may be sent to a subagent"
-    );
+    assert_nothing_sent(&server, &home, "openclaw");
 
     let (status, body) = post(&server, "main-id", "hello");
     assert_eq!(status, 202, "{body}");
