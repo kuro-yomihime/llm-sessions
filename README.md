@@ -125,18 +125,18 @@ on every write (30 min overall timeout). One writer per conversation:
   the working directory, and its process must be the pane's foreground job
   itself, not a process running inside it. Shell/tool foregrounds and panes
   without bracketed paste support are refused.
-- **OpenClaw**: configure the selected instance for gateway WebSocket, HTTP
-  agent turns, or explicitly enabled co-located CLI delivery.
+- **OpenClaw**: a configured instance delivers over gateway WebSocket, HTTP
+  agent turns, or explicitly enabled co-located CLI. Without one,
+  `openclaw agent --session-id <id>` hands the turn to the running Gateway,
+  which owns every session, so idle and live sessions both take messages.
+  A subagent (a `sessions.json` entry under a `:subagent:` key) is refused.
+  SSH discovery reads that index beside the transcripts; over SSH, every
+  transcript beside an index that cannot be read is refused too.
 - **Hermes**: configured API instances prefer Runs admission, then synchronous
   chat only when Runs is unsupported and session continuity is advertised.
   Without an API binding, the existing idle-only CLI path remains; attached
   native sessions are refused (use `J`).
 - **OpenCode**: sends via the live client's loopback server, else `opencode run --session <id>`.
-- **OpenClaw**: `openclaw agent --session-id <id>`; the running Gateway owns
-  every session, so idle and live sessions both take messages through it.
-  A subagent (a `sessions.json` entry under a `:subagent:` key) is refused.
-  SSH discovery reads that index beside the transcripts; over SSH, every
-  transcript beside an index that cannot be read is refused too.
 
 SSH sessions work too, including SSH-only multi-hop routes. No remote
 `llm-sessions` binary is required for sending. Discovery retains the exact OMP
@@ -293,22 +293,23 @@ curl -H "Authorization: Bearer $LLMS_TOKEN" 'http://host:8787/v1/sessions?q=live
 | `POST /v1/sessions/<id>/messages` | `--allow-insert` only: `{"message": "…"}` sends one message as `i` does; `202` with a delivery record |
 | `/v1/deliveries`, `/v1/deliveries/<id>` | `--allow-insert` only: every sent message, newest first, with `state` `pending`, `delivered` or `failed` |
 
-- Read-only by default: no writes, no resume. `--allow-insert` adds the
-  one write above — a message handed to a local session's own agent CLI,
-  or typed into its exact-owner OMP tmux pane (never a configured gateway
-  harness or SSH), with the TUI's rules (one writer per conversation;
-  subagents refused) checked against `/proc` and a fresh listing of its
-  store at request time, by physical path and wherever that listing finds
-  the transcript now (a bucket renamed since the scan is no blind spot):
-  a session an agent opened since the last scan is not resumed — whichever
-  of several transcripts that process holds it as, or when it holds one of
-  the session's subagents, even one spawned since that scan, one
-  `--source`/`-q` hides, or any transcript beneath its subagent directory
-  that no listing shows yet (a header still being written, a subagent's
-  own subagent) — and neither is one when `/proc` or the store cannot show
-  who holds it (`409`). A process that holds the session beside the
-  conversation it is listed with is refused too, never typed to. It needs
-  `--token` and is refused under `--read-only`.
+- Read-only by default: no writes, no resume.
+- `--allow-insert` adds the one write above; it needs `--token` and is
+  refused under `--read-only`. The message goes to a local session's own
+  agent CLI, or is typed into its exact-owner OMP tmux pane — never a
+  configured gateway harness or SSH. The TUI's rules (one writer per
+  conversation, subagents refused) are proven at request time against
+  `/proc` and a fresh listing of the store, by physical path and wherever
+  that listing finds the transcript now (a bucket renamed since the scan
+  included). Nothing is resumed, and the answer is `409`, when:
+  - a process holds the session's transcript — opened since the last scan,
+    or held beside the conversation that process is listed with (it is
+    never typed to either);
+  - a process holds a transcript of one of its subagents — one spawned
+    since the scan, one `--source`/`-q` hides, or any file beneath its
+    subagent directory that no listing shows yet (a header still being
+    written, a subagent's own subagent);
+  - `/proc` or the store cannot show who holds it.
 - A delivery turns `delivered` only after the server has published a scan
   begun after the agent exited, so the transcript read next contains the
   agent's answer; until then it stays `pending`. A second message to a
