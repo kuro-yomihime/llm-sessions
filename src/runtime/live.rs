@@ -215,15 +215,7 @@ impl Fleet {
     /// reached through a symlink lists its transcripts by another name.
     pub fn holders<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = u32> + 'a {
         let physical = fs::canonicalize(path).ok();
-        self.processes
-            .iter()
-            .filter(move |process| {
-                process
-                    .open_sessions
-                    .iter()
-                    .any(|open| open == path || physical.as_deref() == Some(open.as_path()))
-            })
-            .map(|process| process.pid)
+        self.holding(move |open| open == path || physical.as_deref() == Some(open))
     }
 
     /// Every process holding a transcript open anywhere beneath `dir`, at
@@ -232,16 +224,16 @@ impl Fleet {
     /// to its physical path too, since `/proc` names held files by theirs.
     pub fn holders_beneath<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = u32> + 'a {
         let physical = fs::canonicalize(dir).ok();
+        self.holding(move |open| {
+            open.starts_with(dir) || physical.as_deref().is_some_and(|dir| open.starts_with(dir))
+        })
+    }
+
+    /// Every process holding open a transcript that `held` accepts.
+    fn holding<'a>(&'a self, held: impl Fn(&Path) -> bool + 'a) -> impl Iterator<Item = u32> + 'a {
         self.processes
             .iter()
-            .filter(move |process| {
-                process.open_sessions.iter().any(|open| {
-                    open.starts_with(dir)
-                        || physical
-                            .as_deref()
-                            .is_some_and(|physical| open.starts_with(physical))
-                })
-            })
+            .filter(move |process| process.open_sessions.iter().any(|open| held(open)))
             .map(|process| process.pid)
     }
 
