@@ -834,8 +834,8 @@ mod tests {
 
     /// Answer the reaper's request as the poller does: a scan begun now.
     fn scan(rescan: &Rescan) {
-        let generation = rescan.begin();
-        rescan.published(generation);
+        let ticket = rescan.begin();
+        rescan.published(ticket);
     }
 
     /// The reaper reports a delivery only after the poller published the

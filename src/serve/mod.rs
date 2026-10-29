@@ -258,7 +258,7 @@ async fn poll_forever(
         }
         // Noted before the scan reads anything: what it publishes answers
         // the requests made by now, and only those.
-        let generation = rescan.begin();
+        let ticket = rescan.begin();
         let joined = tokio::task::spawn_blocking(move || {
             let out = std::panic::catch_unwind(AssertUnwindSafe(|| poller.tick()));
             (poller, out)
@@ -272,7 +272,7 @@ async fn poll_forever(
         match out {
             Ok(snapshot) => {
                 poll::publish(&tx, snapshot);
-                rescan.published(generation);
+                rescan.published(ticket);
             }
             Err(_) => eprintln!("llm-sessions: a scan panicked; retrying next tick"),
         }

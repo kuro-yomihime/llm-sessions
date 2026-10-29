@@ -109,8 +109,8 @@ pub(super) fn publish(tx: &watch::Sender<Arc<Snapshot>>, snapshot: Snapshot) {
 ///
 /// Only a scan that *began* after the request answers it: one already
 /// running may have read the session before the agent wrote its turn.
-/// Requests are numbered; each scan notes the newest number when it
-/// begins, and publishing it answers every request up to that one.
+/// Each request takes the next ticket; each scan notes the newest ticket
+/// when it begins, and publishing it answers every ticket up to that one.
 #[derive(Default)]
 pub(super) struct Rescan {
     wake: Notify,
@@ -127,17 +127,18 @@ impl Rescan {
     }
 
     /// The poller is about to scan: every request made so far will see
-    /// what it reads. Hand the result to [`Self::published`].
+    /// what it reads. Returns the newest ticket, for [`Self::published`].
     pub fn begin(&self) -> u64 {
         self.requests.load(Ordering::SeqCst)
     }
 
-    /// The poller published the scan it began at `generation`.
-    pub fn published(&self, generation: u64) {
+    /// The poller published the scan [`Self::begin`] returned `ticket` for:
+    /// every ticket up to it is answered.
+    pub fn published(&self, ticket: u64) {
         self.answered.send_if_modified(|answered| {
-            let newer = generation > *answered;
+            let newer = ticket > *answered;
             if newer {
-                *answered = generation;
+                *answered = ticket;
             }
             newer
         });
