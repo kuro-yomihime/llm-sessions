@@ -386,7 +386,7 @@ const MAX_STATUS_WINDOW_HOURS: u64 = 100 * 365 * 24;
 #[cfg(feature = "serve")]
 #[derive(Clone, clap::Args)]
 #[command(after_long_help = "Routes, all GET:\n  \
-    /v1/healthz                    liveness probe, no token; `insert` says whether sending is on\n  \
+    /v1/healthz                    liveness probe, no token; `insert` says whether messages are accepted\n  \
     /v1/sessions?q=QUERY&limit=N   rows as `list --json`, plus a derived `status`\n  \
     /v1/sessions/ID                one row; ID may be a unique prefix\n  \
     /v1/sessions/ID/transcript     the bytes of `show ID --json`\n  \
