@@ -18,7 +18,7 @@ It answers one question: what happened in this project? Browse workspaces → se
 - Liveness via /proc: `●` = a process holds the session file open (exact), `○` = matching agent with cwd inside the workspace (inferred), `·` = written recently. Follow a live session (`f`) or jump tmux focus to it (`J`).
 - Full-text search: optional SQLite FTS5 index built with `llm-sessions index`, used by `body:` queries and `llm-sessions search <words>`.
 - Usage reports: tokens and cost by workspace, model, agent, or day (`llm-sessions usage --by workspace --since 7d`).
-- Resume and insert: `r` quits printing a supported agent's resume command; `i` sends one message through its headless CLI. OpenCode uses its live local server when available.
+- Resume and insert: `r` quits printing a supported agent's resume command; `i` sends one message. Idle sessions use the agent's own CLI; running OMP sessions get a literal paste + Enter in their exactly matched owning tmux pane (empty input prompt required; shell foregrounds refused); OpenClaw uses a configured gateway/HTTP endpoint; Hermes prefers a configured API, else idle-only CLI; OpenCode uses its live local server. Works for SSH hosts, including SSH-only multi-hop routes, with no remote llm-sessions binary. Subagents and `--read-only` are refused.
 - SSH hosts merge: `$XDG_CONFIG_HOME/llm-sessions/hosts.json` (or `llm-sessions hosts add`) merges remote machines' sessions beside local ones.
 - API server: `llm-sessions serve --token <t>` exposes a read-only HTTP + WebSocket API (`/v1/sessions`, `/v1/sessions/<id>/transcript`, `/v1/stream`, `/v1/healthz`).
 - Federation: peers running llm-sessions expose their own hosts (up to 8 hops); `serve --federate` republishes remote sessions. Sessions are merged by (origin UUID, source, id).
@@ -29,7 +29,7 @@ It answers one question: what happened in this project? Browse workspaces → se
 
 - Linux only: liveness reads /proc.
 - Not supported: Cursor GUI, Antigravity, Devin.
-- `serve` has no TLS (use a reverse proxy off loopback); HTTP peers support listing and transcripts, not resume, insert, or `top`.
+- `serve` has no TLS (use a reverse proxy off loopback); HTTP peers support listing and transcripts, not resume, insert, or `top` (a separately configured agent gateway can deliver inserts).
 - Session status (`running`, `idle`, `waiting`, `failed`, `done`) is inferred from liveness and the transcript tail.
 
 ## Docs
