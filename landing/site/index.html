@@ -177,7 +177,7 @@
         </tr>
         <tr>
           <th scope="row">Resume &amp; insert</th>
-          <td>Quit printing a supported agent's resume command, or send one message: idle sessions via the agent's own CLI, running OMP sessions by paste into their exact owning tmux pane, OpenClaw/Hermes via configured gateway or API, OpenCode via its live local server. Works over SSH too, including multi-hop.</td>
+          <td>Quit printing a supported agent's resume command, or send one message: idle sessions via the agent's own CLI, running OMP sessions by paste into their exact owning tmux pane, OpenClaw via configured gateway, HTTP, or opt-in co-located CLI, Hermes via configured API, OpenCode via its live local server. Works over SSH too, including multi-hop.</td>
           <td><kbd>r</kbd> resume · <kbd>i</kbd> insert</td>
         </tr>
         <tr>
@@ -310,7 +310,7 @@
     <li><strong>Linux only.</strong> Liveness reads <code>/proc</code> to find processes holding session files open.</li>
     <li><strong>Rust 1.96+</strong> to build from crates.io or a checkout.</li>
     <li><strong>Not every agent.</strong> Cursor GUI, Antigravity, and Devin are not supported.</li>
-    <li><strong>Insert is one-shot and careful.</strong> One writer per conversation. Live OMP delivery needs an exactly matched tmux pane at an empty input prompt; shell foregrounds, attached Hermes sessions without an API binding, subagents, and <code>--read-only</code> are refused. SSH never prompts for a password.</li>
+    <li><strong>Insert is one-shot and careful.</strong> One writer per conversation. Live OMP delivery needs an exactly matched tmux pane with bracketed paste; shell/tool foregrounds, attached Hermes sessions without an API binding, subagents, and <code>--read-only</code> are refused. SSH never prompts for a password.</li>
     <li><strong>HTTP peers are read-mostly.</strong> Listing and transcripts work; resume, insert, and <code>top</code> do not, unless a separately configured agent gateway delivers inserts.</li>
     <li><strong>No TLS in <code>serve</code>.</strong> Put a reverse proxy in front when binding off loopback. <code>--no-auth</code> works on loopback only.</li>
     <li><strong>SSH is non-interactive.</strong> <code>BatchMode=yes</code>, so passphrase-protected keys fail fast.</li>
