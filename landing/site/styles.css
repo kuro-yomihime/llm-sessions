@@ -207,14 +207,28 @@ h1 {
   border: 1px solid var(--accent);
   background: #1a1b26;
 }
-.term img { display: block; width: 100%; height: auto; }
+.term picture, .term img { display: block; width: 100%; height: auto; }
 .term figcaption {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
   padding: 8px 16px;
   font: 400 0.8125rem/1.5 var(--mono);
   color: #a9b1d6;
   background: #13141c;
   border-top: 1px solid #3b4061;
 }
+.demo-toggle {
+  flex: none;
+  padding: 0 4px;
+  font: inherit;
+  color: #c0caf5;
+  background: transparent;
+  border: 1px solid #3b4061;
+  cursor: pointer;
+}
+.demo-toggle:hover { color: #7aa2f7; border-color: #7aa2f7; }
 .term figcaption code { color: #c0caf5; }
 
 /* ── panes: every section is a TUI pane with its title set into the border ── */

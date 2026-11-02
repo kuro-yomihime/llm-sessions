@@ -91,8 +91,11 @@
   </div>
 
   <figure class="term demo">
-    <img src="/assets/demo.gif" width="1398" height="888" alt="Demo of the llm-sessions terminal UI: workspaces with live sessions, following a subagent link into its transcript, full-text search for “pricing”, the fullscreen reader, a live:yes filter, and the timeline view" fetchpriority="high">
-    <figcaption>Demo recorded with v0.3.0 on fictional session data. Workspaces roll up; liveness is read from <code>/proc</code>.</figcaption>
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="/assets/demo-still.png">
+      <img src="/assets/demo.gif" width="1398" height="888" alt="Demo of the llm-sessions terminal UI: workspaces with live sessions, following a subagent link into its transcript, full-text search for “pricing”, the fullscreen reader, a live:yes filter, and the timeline view" fetchpriority="high">
+    </picture>
+    <figcaption><span>Demo recorded with v0.3.0 on fictional session data. Workspaces roll up; liveness is read from <code>/proc</code>.</span><button class="demo-toggle" type="button" data-demo-toggle hidden>pause</button></figcaption>
   </figure>
 </section>
 
@@ -354,6 +357,25 @@
       }
       setTimeout(() => { btn.textContent = 'copy'; }, 1600);
     });
+  }
+
+  // WCAG 2.2.2: the looping demo must be stoppable. Paused (or reduced
+  // motion, via the <picture> source) shows the GIF's first frame.
+  const toggle = document.querySelector('[data-demo-toggle]');
+  if (toggle) {
+    const source = toggle.closest('figure').querySelector('source');
+    const img = toggle.closest('figure').querySelector('img');
+    const show = playing => {
+      const file = playing ? '/assets/demo.gif' : '/assets/demo-still.png';
+      source.srcset = file;
+      img.src = file;
+      toggle.textContent = playing ? 'pause' : 'play';
+      toggle.setAttribute('aria-label', playing ? 'Pause demo animation' : 'Play demo animation');
+    };
+    let playing = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+    show(playing);
+    toggle.hidden = false;
+    toggle.addEventListener('click', () => { playing = !playing; show(playing); });
   }
 
   const panes = [...document.querySelectorAll('.pane')];
