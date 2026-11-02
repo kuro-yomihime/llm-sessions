@@ -62,6 +62,7 @@ CLI/TUI.
 | OpenClaw | `~/.openclaw/agents/*/sessions/*.jsonl` + `sessions.json` |
 
 Missing agents are skipped; a failing source shows a status-bar warning.
+Warnings you have already seen can be silenced (see [Warnings](#warnings)).
 Not supported: Cursor GUI, Antigravity, Devin.
 
 ## Commands
@@ -81,6 +82,7 @@ llm-sessions serve --token <t>   # read-only HTTP/WebSocket API
 llm-sessions hosts               # remote hosts, pinned origins, transports (--json)
 llm-sessions sources             # this machine's stores and scan costs (--json)
 llm-sessions doctor              # diagnostics (--json)
+llm-sessions warnings            # silenced warnings; silence|unsilence <text>
 llm-sessions completions bash
 llm-sessions man
 ```
@@ -236,6 +238,33 @@ valid identity aside, that identity is kept as `origin-id.init.*.conflict` and
 the repair fails rather than report a mismatched identity.
 
 Use `show <id> --origin <uuid> --source <agent>` if IDs collide.
+
+## Warnings
+
+Silence a warning you have seen and chose to ignore by pasting it, with or
+without the `llm-sessions: ` prefix:
+
+```sh
+llm-sessions warnings silence 'ar-2: federation protocol unavailable: cannot query local-only processes'
+llm-sessions warnings            # list entries (--json)
+llm-sessions warnings unsilence 'ar-2: federation protocol unavailable: cannot query local-only processes'
+```
+
+Entries live in `$XDG_CONFIG_HOME/llm-sessions/warnings.json` and can be
+edited by hand:
+
+```json
+{ "silenced": ["ar-2: federation protocol unavailable"] }
+```
+
+- An entry hides every warning that **contains** it, so a shorter entry
+  covers more (`ar-2: ` silences everything about `ar-2`).
+- Applies to stderr warnings, the TUI status bar and help list (picked up on
+  the next rescan), and `serve`'s log. Lines explaining a command's own
+  result (an empty `body:` search, `hosts add` rewriting a broken
+  `hosts.json`) always print.
+- `doctor`, `federation` output, and the API's `warnings`/`failures` still
+  report everything.
 
 ## Serve
 
