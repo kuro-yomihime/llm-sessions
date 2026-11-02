@@ -18,6 +18,7 @@ use crate::runtime::status::{
     Facts, Settled, Status, WaitingReason, analyze, derive_status, settle,
 };
 use crate::source::remote;
+use crate::storage::silenced::{Silenced, Watched};
 
 /// A session, as the server keys it: full canonical identity, so a local row
 /// and a federated row that share an agent and id never share a status, a
@@ -165,6 +166,9 @@ pub(super) struct Poller {
     /// Failure lines already printed; a broken store is reported once, not
     /// once per tick.
     warned: HashSet<String>,
+    /// `warnings.json`, rechecked every tick like gateway mode's hosts.json
+    /// but reparsed only when it changes.
+    silenced: Watched,
 }
 
 impl Poller {
@@ -186,6 +190,7 @@ impl Poller {
             sources,
             settled: HashMap::new(),
             warned: HashSet::new(),
+            silenced: Watched::default(),
         }
     }
 
@@ -196,7 +201,7 @@ impl Poller {
     }
 
     fn warn(&mut self, message: String) {
-        if !self.warned.contains(&message) {
+        if !self.silenced.current.covers(&message) && !self.warned.contains(&message) {
             eprintln!("llm-sessions: {message}");
             self.warned.insert(message);
         }
@@ -205,6 +210,12 @@ impl Poller {
     pub fn tick(&mut self) -> Snapshot {
         let now = OffsetDateTime::now_utc();
         self.fleet.refresh();
+        if let Some(failure) = self
+            .silenced
+            .refresh(&Silenced::default_path(self.loader.home()))
+        {
+            self.warn(failure);
+        }
         // Gateway mode rereads hosts.json every tick: a peer added after
         // startup is discovered without a restart, like the request-local
         // federation route.
@@ -413,5 +424,30 @@ mod tests {
         );
         let ids: Vec<&str> = kept.iter().map(|session| session.id.as_str()).collect();
         assert_eq!(ids, ["remote-omp"]);
+    }
+
+    /// A silenced line is not marked as printed, so unsilencing it while
+    /// `serve` runs prints it on the next occurrence.
+    #[test]
+    fn an_unsilenced_warning_prints_on_its_next_occurrence() {
+        let home = tempfile::tempdir().unwrap();
+        let mut poller = Poller::new(
+            Loader::new(home.path()),
+            Arc::new(Query::parse("")),
+            Duration::from_secs(1),
+            Arc::new(FactsCache::default()),
+            false,
+            Vec::new(),
+        );
+        let message = "ar-2: federation protocol unavailable";
+        poller.silenced.current = Silenced {
+            silenced: vec!["ar-2: ".into()],
+        };
+        poller.warn(message.into());
+        assert!(poller.warned.is_empty(), "silenced, so not printed");
+
+        poller.silenced.current = Silenced::default();
+        poller.warn(message.into());
+        assert!(poller.warned.contains(message));
     }
 }
