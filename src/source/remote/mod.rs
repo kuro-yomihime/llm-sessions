@@ -303,11 +303,8 @@ impl Config {
 
     /// Path-based core, the counterpart of [`Config::load_at`].
     pub(crate) fn save_at(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(crate::error::io(parent))?;
-        }
         let text = serde_json::to_string_pretty(self).map_err(Error::Json)?;
-        std::fs::write(path, text + "\n").map_err(crate::error::io(&path))
+        crate::storage::write_atomic(path, (text + "\n").as_bytes())
     }
 
     /// Path-based core, so tests can point at a tempdir without their
