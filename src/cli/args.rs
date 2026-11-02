@@ -74,14 +74,19 @@ pub enum Command {
     /// Report orphaned processes, dead paths, and stale caches.
     #[command(display_order = 12)]
     Doctor(DoctorArgs),
-    /// Archive or unarchive sessions by id.
+    /// List, silence, or unsilence warnings (warnings.json). A silenced
+    /// entry hides every warning containing it from the TUI, stderr, and
+    /// serve's log; doctor and machine output still show everything.
     #[command(display_order = 13)]
+    Warnings(WarningsArgs),
+    /// Archive or unarchive sessions by id.
+    #[command(display_order = 14)]
     Archive(ArchiveArgs),
     /// Print a shell completion script.
-    #[command(display_order = 14)]
+    #[command(display_order = 15)]
     Completions(CompletionsArgs),
     /// Print the roff man page.
-    #[command(display_order = 15)]
+    #[command(display_order = 16)]
     Man,
     /// Print this instance's stable federation identity.
     Origin {
@@ -173,6 +178,26 @@ pub struct SourcesArgs {
     /// Emit agent, sessions (or error), seconds, and roots as JSON.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct WarningsArgs {
+    /// Emit the silenced entries as a JSON array.
+    #[arg(long)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Option<WarningsCommand>,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum WarningsCommand {
+    /// Stop showing every warning that contains TEXT, e.g. the whole line
+    /// after `llm-sessions: `, or a prefix like `ar-2: federation`.
+    Silence { text: String },
+    /// Show warnings containing TEXT again; TEXT must match an entry exactly.
+    Unsilence { text: String },
 }
 
 #[derive(Debug, Clone, Subcommand)]

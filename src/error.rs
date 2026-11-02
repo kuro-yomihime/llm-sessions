@@ -33,6 +33,11 @@ pub enum Error {
     #[error("no session {id} in {}", db.display())]
     MissingRow { db: PathBuf, id: String },
 
+    /// A settings file a command would rewrite is unreadable; saving over
+    /// it would drop what the user wrote.
+    #[error("{0}; fix or remove the file first")]
+    UnreadableConfig(String),
+
     #[error("{host}: {message}")]
     Remote { host: String, message: String },
 

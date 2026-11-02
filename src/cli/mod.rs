@@ -9,6 +9,7 @@ mod report;
 mod session;
 mod top;
 mod tui;
+mod warnings;
 
 use std::path::Path;
 
@@ -20,7 +21,7 @@ use llm_sessions::source::remote::OriginInit;
 use llm_sessions::{Result, Scan, home};
 use time::OffsetDateTime;
 
-use self::args::{Cli, Command, HostsCommand};
+use self::args::{Cli, Command, HostsCommand, WarningsCommand};
 
 pub fn run() -> Result<()> {
     let home = home()?;
@@ -112,6 +113,14 @@ pub fn run() -> Result<()> {
                 dashboard: args.dashboard,
             },
         ),
+        Some(Command::Warnings(args)) => match args.command {
+            None => warnings::list(&home, args.json),
+            Some(_) if cli.read_only => Err(Error::ReadOnly {
+                what: "editing warnings.json",
+            }),
+            Some(WarningsCommand::Silence { text }) => warnings::silence(&home, &text),
+            Some(WarningsCommand::Unsilence { text }) => warnings::unsilence(&home, &text),
+        },
         Some(Command::Doctor(args)) => report::doctor(&home, &args),
         Some(Command::Completions(args)) => {
             let mut command = <Cli as clap::CommandFactory>::command();
