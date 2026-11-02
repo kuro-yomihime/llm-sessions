@@ -63,7 +63,9 @@ root, not a subdirectory.
 - `site/assets/demo.gif` is a recording of the real TUI (v0.3.0) on
   fictional demo data in a throwaway `$HOME`: tmux `capture-pane -e`
   frames rendered to PNG in the screenshots' palette, assembled with
-  ffmpeg. `site/assets/og.png` (1200×630) is cut from one of its frames.
+  ffmpeg. `site/assets/og.png` (1200×630) is cut from one of its frames;
+  `site/assets/demo-still.png` is its first frame, shown when the demo is
+  paused or the reader prefers reduced motion. Regenerate both with the GIF.
 - `site/assets/screenshots/` are copies of `assets/screenshots/` at the
   repository root. Refresh them when those change.
 - `site/fonts/` holds JetBrains Mono 400 and 700, subset to Latin plus box
