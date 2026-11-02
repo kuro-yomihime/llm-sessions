@@ -164,6 +164,8 @@ pub struct App {
     /// Saved session shortcuts; letters, persisted under the state dir.
     bookmarks: crate::storage::alias::Store,
     bookmark_path: PathBuf,
+    /// `warnings.json`, reread on every rescan; `None` silences nothing.
+    silenced_path: Option<PathBuf>,
     /// The clock every displayed timestamp is converted to. Captured once at
     /// startup, so a session does not drift while the process runs.
     offset: UtcOffset,
@@ -305,11 +307,18 @@ impl App {
                 failure,
             )
         };
+        // Test homes must not read the developer's real config either
+        // (XDG_CONFIG_HOME wins over `home`); tests set the field instead.
+        #[cfg(test)]
+        let silenced_path: Option<PathBuf> = None;
+        #[cfg(not(test))]
+        let silenced_path = Some(crate::storage::silenced::Silenced::default_path(home));
         scan.failures.extend(problems);
         scan.failures.extend(alias_failure);
         cache.poll(true);
         scan.append(cache.sessions().to_vec());
         scan.assemble();
+        drop_silenced(silenced_path.as_deref(), &mut scan.failures);
         let mut app = Self {
             home: home.to_path_buf(),
             sources,
@@ -321,6 +330,7 @@ impl App {
             remote: cache,
             bookmarks,
             bookmark_path,
+            silenced_path,
             offset: clock::offset(),
             sessions: scan.sessions,
             failures: scan.failures,
@@ -627,6 +637,7 @@ impl App {
         self.failures
             .extend(self.local_origin_failure.iter().cloned());
         self.failures.extend(self.remote.failures().iter().cloned());
+        drop_silenced(self.silenced_path.as_deref(), &mut self.failures);
         self.apply_cached_usage();
         self.regroup();
 
@@ -1572,6 +1583,16 @@ impl App {
             Err(e) => self.status = Some(e.to_string()),
         }
     }
+}
+
+/// Drop what `warnings.json` silences. Reread on every rescan, so
+/// `llm-sessions warnings silence` in another terminal takes effect without
+/// a restart; a broken file silences nothing and says so.
+fn drop_silenced(path: Option<&Path>, failures: &mut Vec<String>) {
+    let Some(path) = path else { return };
+    let (silenced, failure) = crate::storage::silenced::Silenced::load_at(path);
+    silenced.retain(failures);
+    failures.extend(failure);
 }
 
 fn prompt_of(text: String, search: bool) -> Prompt {

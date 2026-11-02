@@ -2068,3 +2068,64 @@ fn fleet_parent_inheritance_never_crosses_origins_or_claims_local_processes() {
     app.jump_live();
     assert_eq!(app.status(), Some("selected session has no live tmux pane"));
 }
+
+/// A source whose every scan fails with `message`.
+struct Failing(SourceId, &'static str);
+
+impl Source for Failing {
+    fn id(&self) -> SourceId {
+        self.0
+    }
+    fn roots(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    fn list(&self) -> crate::Result<Vec<SessionSummary>> {
+        let (host, message) = self.1.split_once(": ").unwrap();
+        Err(crate::Error::Remote {
+            host: host.into(),
+            message: message.into(),
+        })
+    }
+    fn open(&self, _: &Locator) -> crate::Result<crate::model::Transcript> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn a_rescan_rereads_warnings_json_and_a_broken_file_takes_the_silenced_lines_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("warnings.json");
+    let mut app = App::new(
+        dir.path(),
+        vec![
+            Box::new(Failing(
+                SourceId::Omp,
+                "ar-2: federation protocol unavailable",
+            )),
+            Box::new(Failing(
+                SourceId::Codex,
+                "ar-3: unreachable: ssh exited 255",
+            )),
+        ],
+        Vec::new(),
+        Vec::new(),
+        None,
+        None,
+        Fleet::default(),
+    );
+    app.silenced_path = Some(path.clone());
+
+    std::fs::write(&path, r#"{ "silenced": ["ar-2: "] }"#).unwrap();
+    app.rescan();
+    assert_eq!(app.failures(), ["codex: ar-3: unreachable: ssh exited 255"]);
+
+    std::fs::write(&path, "{").unwrap();
+    app.rescan();
+    assert_eq!(
+        app.failures().len(),
+        3,
+        "a broken file silences nothing: {:?}",
+        app.failures()
+    );
+    assert!(app.failures()[2].starts_with("warnings.json: "));
+}
