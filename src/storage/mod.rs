@@ -3,6 +3,7 @@
 pub mod alias;
 pub mod index;
 pub mod overlay;
+pub mod silenced;
 pub(crate) mod sqlite;
 
 /// Replace `path` with `contents` through a sibling temp file and a rename,
