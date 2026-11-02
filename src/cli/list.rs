@@ -144,6 +144,8 @@ fn body_restriction(home: &Path, query: &Query) -> Option<HashSet<(SourceId, Str
     match body_hits(home, query)? {
         Ok(hits) => Some(hits),
         Err(e) => {
+            // Not `warn`: this explains why the listing is empty; silenced,
+            // the query would look like it matched nothing.
             eprintln!("llm-sessions: body: search failed: {e}; run `llm-sessions index`");
             Some(HashSet::new())
         }

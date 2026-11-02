@@ -12,12 +12,14 @@ mod tui;
 mod warnings;
 
 use std::path::Path;
+use std::sync::LazyLock;
 
 use clap::Parser;
 use llm_sessions::catalog::loader::{Cached, Loader, Remote};
 use llm_sessions::error::Error;
 use llm_sessions::runtime::live::Fleet;
 use llm_sessions::source::remote::OriginInit;
+use llm_sessions::storage::silenced::Silenced;
 use llm_sessions::{Result, Scan, home};
 use time::OffsetDateTime;
 
@@ -38,7 +40,7 @@ pub fn run() -> Result<()> {
         )
         && let Err(error) = llm_sessions::federation::ensure_origin(&home)
     {
-        eprintln!("llm-sessions: origin identity unavailable: {error}");
+        warn(&format!("origin identity unavailable: {error}"));
     }
     match cli.command {
         None => tui::run(&home, cli.read_only),
@@ -218,8 +220,31 @@ fn emit(line: &str) {
     }
 }
 
+/// What `warnings.json` silences, read the first time a warning is printed:
+/// commands that never warn (`completions`, `warnings silence`) never read it,
+/// and a broken file is reported at most once per process.
+static SILENCED: LazyLock<Silenced> = LazyLock::new(|| {
+    let Ok(home) = home() else {
+        return Silenced::default();
+    };
+    let (silenced, failure) = Silenced::load(&home);
+    if let Some(failure) = failure {
+        eprintln!("llm-sessions: {failure}");
+    }
+    silenced
+});
+
+/// A `llm-sessions: …` line about the environment, unless the user has
+/// silenced it. Replies to the command itself (`wrote …`, `no matches`)
+/// are not warnings and print directly.
+fn warn(message: &str) {
+    if !SILENCED.covers(message) {
+        eprintln!("llm-sessions: {message}");
+    }
+}
+
 fn report_failures(scan: &Scan) {
     for message in &scan.failures {
-        eprintln!("llm-sessions: {message}");
+        warn(message);
     }
 }

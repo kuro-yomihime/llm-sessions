@@ -9,7 +9,7 @@ use llm_sessions::catalog::workspace;
 use llm_sessions::error::Error;
 use llm_sessions::source::{self, remote};
 
-use super::emit;
+use super::{emit, warn};
 
 /// One line per local store: sessions found (or the error), what the scan
 /// cost, and its roots. Remote machines are `hosts`, which probes them.
@@ -106,7 +106,7 @@ pub(super) fn list(home: &Path, json: bool) -> Result<()> {
         emit(&serde_json::to_string_pretty(&rows)?);
     }
     if let Some(failure) = failure {
-        eprintln!("llm-sessions: {failure}");
+        warn(&failure);
     }
     Ok(())
 }
@@ -152,6 +152,8 @@ pub(super) fn add(home: &Path, args: super::args::AddHostArgs) -> Result<()> {
         });
     }
     let (mut config, failure) = remote::Config::load(home);
+    // Not `warn`: this says the command is about to overwrite the user's
+    // file, so no warnings.json entry may hide it.
     if let Some(failure) = failure {
         eprintln!("llm-sessions: {failure} (rewriting the file)");
     }
@@ -179,7 +181,7 @@ pub(super) fn add(home: &Path, args: super::args::AddHostArgs) -> Result<()> {
             format!("enrolled {origin}")
         }
         Err(error) => {
-            eprintln!("llm-sessions: {error}");
+            warn(&error.to_string());
             match entry.origin_id.as_deref() {
                 Some(origin) => format!("existing pin {origin} retained; probe failed"),
                 None => "saved unpinned; enrollment failed".to_owned(),

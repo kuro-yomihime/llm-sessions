@@ -7,7 +7,7 @@ use llm_sessions::runtime::live::{Activity, Process};
 use llm_sessions::{Result, SessionSummary};
 
 use super::args::TopArgs;
-use super::{Liveliness, Loaded, emit, scan_all};
+use super::{Liveliness, Loaded, emit, scan_all, warn};
 
 /// One row per running agent process.
 ///
@@ -76,7 +76,7 @@ pub(super) fn run(home: &Path, args: &TopArgs) -> Result<()> {
                     })
                 })),
                 // One machine's absence must not hide the others' rows.
-                Err(e) => eprintln!("llm-sessions: {e}"),
+                Err(e) => warn(&e.to_string()),
             }
         }
         let mut rows = rows;
@@ -155,7 +155,7 @@ pub(super) fn run(home: &Path, args: &TopArgs) -> Result<()> {
                     ));
                 }
             }
-            Err(e) => eprintln!("llm-sessions: {e}"),
+            Err(e) => warn(&e.to_string()),
         }
     }
     Ok(())
