@@ -101,6 +101,16 @@ impl Snapshot {
             &self.watched_metadata
         }
     }
+
+    /// Serialize `watched` into both the full and metadata-only stream payloads.
+    pub fn set_watched(&mut self, watched: &[&SessionSummary]) {
+        let rows: Vec<Row> = watched.iter().map(|s| self.row(s)).collect();
+        self.watched = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_owned());
+        let projected: Vec<SessionSummary> = watched.iter().map(|s| metadata_only(s)).collect();
+        let meta_rows: Vec<Row> = projected.iter().map(|s| self.row(s)).collect();
+        self.watched_metadata =
+            serde_json::to_string(&meta_rows).unwrap_or_else(|_| "[]".to_owned());
+    }
 }
 
 /// Project a [`SessionSummary`] onto content-free metadata by stripping
@@ -374,12 +384,7 @@ impl Poller {
             watched_metadata: String::new(),
             peers,
         };
-        let rows: Vec<Row> = watched.iter().map(|s| snapshot.row(s)).collect();
-        snapshot.watched = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_owned());
-        let projected: Vec<SessionSummary> = watched.iter().map(|s| metadata_only(s)).collect();
-        let meta_rows: Vec<Row> = projected.iter().map(|s| snapshot.row(s)).collect();
-        snapshot.watched_metadata =
-            serde_json::to_string(&meta_rows).unwrap_or_else(|_| "[]".to_owned());
+        snapshot.set_watched(&watched);
         snapshot.sessions = sessions;
         snapshot
     }

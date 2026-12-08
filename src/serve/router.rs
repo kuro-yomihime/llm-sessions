@@ -1830,9 +1830,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(full_detail["title"], "title dead-2");
 
-        // Stream frames strip titles for metadata-only keys too.
-        let mut titled_snap = snapshot(r#"[{"id":"live-1","title":"secret ai summary"}]"#);
-        titled_snap.watched_metadata = r#"[{"id":"live-1","title":null}]"#.to_owned();
+        // Stream frames built through production `Snapshot::set_watched` strip
+        // titles for metadata-only keys while preserving them for `sessions:read`.
+        let mut titled_snap = snapshot("");
+        let watched_row = titled_snap.sessions[0].clone();
+        titled_snap.set_watched(&[&watched_row]);
         tx.send(Arc::new(titled_snap)).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1856,7 +1858,7 @@ mod tests {
         let full_frame: serde_json::Value =
             serde_json::from_str(full_ws.next().await.unwrap().unwrap().to_text().unwrap())
                 .unwrap();
-        assert_eq!(full_frame["sessions"][0]["title"], "secret ai summary");
+        assert_eq!(full_frame["sessions"][0]["title"], "title live-1");
 
         // Downgrading the full key (dropping `sessions:read`) closes its open
         // content stream before sending a newly published title.

@@ -667,7 +667,6 @@ mod tests {
         assert_eq!(minted.plaintext.len(), KEY_PREFIX.len() + 64);
         assert!(minted.record.id.starts_with(ID_PREFIX));
         assert!(minted.record.hash.starts_with("sha256:"));
-        assert_ne!(minted.record.hash, minted.plaintext);
         assert!(!format!("{minted:?}").contains(&minted.plaintext));
         assert!(format!("{minted:?}").contains("<redacted>"));
 

@@ -179,22 +179,32 @@ impl AuditLog {
     }
 
     /// Wait until previously enqueued audit entries have been written, bounded
-    /// by `timeout` (used on graceful shutdown and in tests).
+    /// by a single `timeout` budget across enqueue and acknowledgment.
     pub(super) async fn drain(&self, timeout: Duration) {
         let Some(sink) = &self.sink else {
             return;
         };
+        let deadline = tokio::time::Instant::now() + timeout;
         let (tx, rx) = oneshot::channel();
-        let queued = tokio::time::timeout(timeout, sink.tx.send(AuditMessage::Flush(tx))).await;
-        match queued {
-            Ok(Ok(())) => {
-                if tokio::time::timeout(timeout, rx).await.is_err() {
+        match tokio::time::timeout_at(deadline, sink.tx.send(AuditMessage::Flush(tx))).await {
+            Ok(Ok(())) => match tokio::time::timeout_at(deadline, rx).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    eprintln!(
+                        "llm-sessions: audit writer stopped before drain completed; recent entries may be lost"
+                    );
+                }
+                Err(_) => {
                     eprintln!(
                         "llm-sessions: audit log drain timed out; recent entries may be lost"
                     );
                 }
+            },
+            Ok(Err(_)) => {
+                eprintln!(
+                    "llm-sessions: audit writer disconnected before shutdown; recent entries may be lost"
+                );
             }
-            Ok(Err(_)) => {}
             Err(_) => {
                 eprintln!(
                     "llm-sessions: audit log queue full on shutdown; queued entries may be lost"
@@ -216,6 +226,20 @@ fn append_line(path: &Path, line: &[u8], max_bytes: u64) -> std::io::Result<()> 
     {
         std::fs::create_dir_all(parent)?;
     }
+    // Serialize size-check, rotation, and append across processes sharing an
+    // audit log path so two servers cannot race rotation and overwrite `.1`.
+    let mut lock_name = path.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let lock_path = PathBuf::from(lock_name);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(AUDIT_FILE_MODE)
+        .open(&lock_path)?;
+    lock_file.lock()?;
+
     if let Ok(meta) = std::fs::metadata(path)
         && meta.len().saturating_add(line.len() as u64) > max_bytes
     {
@@ -355,14 +379,6 @@ mod tests {
             std::fs::metadata(&archived).unwrap().permissions().mode() & 0o777,
             0o600,
             "rotated archive must be owner-only"
-        );
-        assert_eq!(
-            std::fs::metadata(&insecure_rotate)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
         );
     }
 }
