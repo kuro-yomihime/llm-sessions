@@ -210,10 +210,21 @@ impl KeyStore {
     fn parse(text: &str) -> std::result::Result<Self, String> {
         let store: Self =
             serde_json::from_str(text).map_err(|error| format!("api-keys.json: {error}"))?;
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_hashes = BTreeSet::new();
         for key in &store.keys {
-            if decode_hash(&key.hash).is_none() {
+            let Some(digest) = decode_hash(&key.hash) else {
                 return Err(format!(
                     "api-keys.json: key {:?} has an invalid hash format (expected sha256:<64 hex>)",
+                    key.id
+                ));
+            };
+            if !seen_ids.insert(key.id.as_str()) {
+                return Err(format!("api-keys.json: duplicate key id {:?}", key.id));
+            }
+            if !seen_hashes.insert(digest) {
+                return Err(format!(
+                    "api-keys.json: duplicate key hash for key {:?}",
                     key.id
                 ));
             }
@@ -514,16 +525,17 @@ impl WatchedKeys {
         state.store.has_active(now)
     }
 
-    /// Reload if needed and report whether the key with `id` is still enabled
-    /// and unexpired (for closing long-lived WebSocket streams on revocation).
-    pub fn is_key_active(&self, id: &str, now: OffsetDateTime) -> bool {
+    /// Reload if needed and report whether the key with `id` is still enabled,
+    /// unexpired, and holds `scope` (for closing long-lived WebSocket streams
+    /// on revocation or scope narrowing).
+    pub fn key_still_allows(&self, id: &str, scope: &str, now: OffsetDateTime) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.refresh();
-        state
-            .store
-            .keys
-            .iter()
-            .any(|key| key.id == id && key.is_active(now))
+        state.store.keys.iter().any(|key| {
+            key.id == id
+                && key.is_active(now)
+                && key.scopes.iter().any(|granted| granted.as_str() == scope)
+        })
     }
 }
 
@@ -745,6 +757,39 @@ mod tests {
             Verification::Unknown,
             "corrupted key file must fail closed"
         );
+    }
+
+    #[test]
+    fn duplicate_hashes_or_ids_are_rejected_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api-keys.json");
+        let hash =
+            hash_key("llms_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        let payload = serde_json::json!({
+            "keys": [
+                {
+                    "id": "k_000000000001",
+                    "name": "revoked",
+                    "hash": hash,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "scopes": ["stats:read"],
+                    "expires_at": null,
+                    "enabled": false
+                },
+                {
+                    "id": "k_000000000002",
+                    "name": "duplicate",
+                    "hash": hash,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "scopes": ["stats:read"],
+                    "expires_at": null,
+                    "enabled": true
+                }
+            ]
+        });
+        std::fs::write(&path, payload.to_string()).unwrap();
+        let err = KeyStore::load_strict_at(&path).unwrap_err();
+        assert!(err.contains("duplicate key hash"), "{err}");
     }
 
     #[test]

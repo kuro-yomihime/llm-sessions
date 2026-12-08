@@ -293,10 +293,10 @@ llm-sessions keys revoke <id>    # takes effect immediately without restarting s
 | `/v1/healthz` | none | version and host; `insert` says whether messages are accepted |
 | `/v1/whoami` | any auth | authenticated caller `auth`, `id`, `name`, `scopes`, and `expiresAt` |
 | `/v1/hosts` | `sessions:metadata` | the labels `host:` can name: `local` (with its hostname, `local: true`), then peers (`local: false`, even one named `local`) |
-| `/v1/sessions?q=<query>&limit=N&tz=+02:00` | `sessions:metadata` (`body:` also needs `sessions:read`) | `list --json` rows plus `status`, running first then newest; `warnings` for filters that cannot match as written; `tz` is the UTC offset calendar words use (default UTC; send `+` as `%2B`) |
+| `/v1/sessions?q=<query>&limit=N&tz=+02:00` | `sessions:metadata` (`body:` also needs `sessions:read`) | `list --json` rows (including titles) plus `status`, running first then newest; `warnings` for filters that cannot match as written; `tz` is the UTC offset calendar words use (default UTC; send `+` as `%2B`) |
 | `/v1/sessions/<id>` | `sessions:metadata` | one row |
 | `/v1/sessions/<id>/transcript` | `sessions:read` | `show <id> --json` plus `redacted` (`false`; reserved for a future redaction pass) |
-| `/v1/stats?since=&tz=` | `stats:read` | aggregate session counts, liveness, and usage (`totals`, `byAgent`, `byWorkspace`, `byDay`) |
+| `/v1/stats?since=&tz=` | `stats:read` | aggregate session counts, liveness, and usage (`totals`, `byAgent`, `byDay`; `byWorkspace` is included when the key also holds `sessions:metadata`) |
 | `/v1/stream` | `sessions:metadata` | WebSocket snapshots on change, ping every 20 s |
 | `/v1/federation/*` | server `--token` | peer discovery for other `llm-sessions` instances |
 | `POST /v1/sessions/<id>/messages` | server `--token` | `--allow-insert` only: `{"message": "…"}` sends one message as `i` does; `202` with a delivery record |
@@ -326,9 +326,11 @@ llm-sessions keys revoke <id>    # takes effect immediately without restarting s
 - Token (≥16 chars) or an active scoped API key required. `--no-auth` works on loopback only.
 - Scoped keys (`llm-sessions keys`) are read-only by construction: they are
   checked per-request (`401` missing/invalid/revoked/expired, `403` wrong scope)
-  and never reach `--allow-insert` or `/v1/federation/*`.
-- Every API request is appended as JSONL to `$XDG_STATE_HOME/llm-sessions/api-audit.jsonl`
-  (override with `--audit-log <path>`; skipped under `--read-only`).
+  and never reach `--allow-insert` or `/v1/federation/*`. HTTP revocation takes
+  effect immediately; open `/v1/stream` connections close within one ping
+  interval (≤20 s).
+- Every matched API request is appended as JSONL to `$XDG_STATE_HOME/llm-sessions/api-audit.jsonl`
+  (path truncated to 256 bytes, rotated at 10 MiB; override with `--audit-log <path>`; skipped under `--read-only`).
 - No TLS: put a reverse proxy in front when off loopback (binding a non-loopback address prints a startup warning).
 - `--cors-origin <url>` allows a browser page on another origin.
 - `--source` / `-q` restrict what is published.

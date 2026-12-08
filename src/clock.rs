@@ -51,7 +51,8 @@ pub fn parse_since(spec: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
 }
 
 fn relative_since(spec: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
-    let (number, unit) = spec.split_at(spec.len().checked_sub(1)?);
+    let unit_at = spec.char_indices().last()?.0;
+    let (number, unit) = spec.split_at(unit_at);
     let number = number.parse::<i64>().ok()?;
     if number < 0 {
         return None;
@@ -72,7 +73,8 @@ pub fn parse_until(spec: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
 }
 
 fn relative_until(spec: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
-    let (number, unit) = spec.split_at(spec.len().checked_sub(1)?);
+    let unit_at = spec.char_indices().last()?.0;
+    let (number, unit) = spec.split_at(unit_at);
     let number = number.parse::<i64>().ok()?;
     if number <= 0 {
         return None;
@@ -109,6 +111,7 @@ mod tests {
             OffsetDateTime::parse("2026-09-01T12:00:00Z", &Rfc3339).ok()
         );
         assert_eq!(parse_since("later", now), None);
+        assert_eq!(parse_since("7é", now), None);
     }
 
     #[test]
@@ -124,7 +127,7 @@ mod tests {
             parse_until("2027-01-01T00:00:00Z", now),
             OffsetDateTime::parse("2027-01-01T00:00:00Z", &Rfc3339).ok()
         );
-        for bad in ["0d", "-1d", "later", "", "7x"] {
+        for bad in ["0d", "-1d", "later", "", "7x", "7é"] {
             assert_eq!(parse_until(bad, now), None, "{bad}");
         }
     }

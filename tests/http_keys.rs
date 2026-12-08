@@ -1,12 +1,11 @@
 #![cfg(all(feature = "serve", feature = "http"))]
 //! End-to-end verification of scoped API keys against the real `llm-sessions`
 //! binary: default-closed startup, per-scope authorization, whoami, stats,
-//! `redacted` stub flag, hot revocation without restart, audit log, and
-//! non-loopback bind warning.
+//! `redacted` stub flag, hot revocation without restart, and audit log.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -15,7 +14,6 @@ use serde_json::{Value, json};
 struct Server {
     child: Child,
     url: String,
-    log: PathBuf,
 }
 
 impl Drop for Server {
@@ -95,7 +93,6 @@ fn spawn_serve(home: &Path, extra_args: &[&str]) -> Server {
             return Server {
                 child,
                 url: format!("http://{address}"),
-                log,
             };
         }
         if let Some(status) = child.try_wait().unwrap() {
@@ -346,27 +343,4 @@ fn scoped_keys_enforce_permissions_revoke_live_and_write_audit_log() {
             && entry["status"] == 401
             && entry["reason"] == "revoked"
     }));
-}
-
-#[test]
-fn binding_non_loopback_prints_a_startup_warning() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
-    let _ = ok_json(
-        home,
-        &[
-            "keys",
-            "create",
-            "remote-bot",
-            "--scope",
-            "sessions:metadata",
-            "--json",
-        ],
-    );
-    let server = spawn_serve(home, &["--bind", "0.0.0.0:0"]);
-    let log = fs::read_to_string(&server.log).unwrap();
-    assert!(
-        log.contains("warning: binding non-loopback address"),
-        "expected non-loopback warning in startup log: {log}"
-    );
 }

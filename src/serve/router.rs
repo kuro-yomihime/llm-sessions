@@ -113,10 +113,14 @@ pub(super) fn router(app: Arc<App>) -> Router {
             app.clone(),
             auth::bearer_or_query,
         ));
-    let routes = Router::new()
-        .route("/v1/healthz", get(healthz))
+    let api = Router::new()
         .merge(rest)
-        .merge(stream);
+        .merge(stream)
+        .route_layer(middleware::from_fn_with_state(
+            app.clone(),
+            audit::log_request,
+        ));
+    let routes = Router::new().route("/v1/healthz", get(healthz)).merge(api);
     // The page is public, like healthz: it carries no data or secret.
     #[cfg(feature = "dashboard")]
     let routes = if app.dashboard {
@@ -126,10 +130,6 @@ pub(super) fn router(app: Arc<App>) -> Router {
     };
     routes
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such route") })
-        .layer(middleware::from_fn_with_state(
-            app.clone(),
-            audit::log_request,
-        ))
         .layer(middleware::from_fn_with_state(
             app.clone(),
             auth::valid_host,
@@ -249,8 +249,13 @@ impl Bucket {
 }
 
 /// Aggregate activity and spend over the published snapshot (`stats:read`).
+///
+/// `byWorkspace` exposes filesystem paths, so it is included only when the
+/// caller also holds `sessions:metadata`; stats-only keys still receive
+/// `totals.workspaces`.
 async fn stats(
     State(app): State<Arc<App>>,
+    Extension(principal): Extension<Principal>,
     Query(params): Query<StatsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let offset = match params.tz.as_deref() {
@@ -329,35 +334,60 @@ async fn stats(
         })
         .collect();
 
-    Ok(Json(json!({
-        "serverTime": now(),
-        "tz": format_offset(offset),
-        "since": since.and_then(|at| at.format(&Rfc3339).ok()),
-        "totals": {
-            "sessions": totals.sessions,
-            "live": totals.live,
-            "archived": archived,
-            "subagents": subagents,
-            "workspaces": workspace_count,
-            "priced": totals.priced,
-            "usage": totals.usage,
-        },
-        "byAgent": agents.into_iter().map(|(agent, bucket)| json!({
-            "agent": agent,
-            "sessions": bucket.sessions,
-            "live": bucket.live,
-            "priced": bucket.priced,
-            "usage": bucket.usage,
-        })).collect::<Vec<_>>(),
-        "byWorkspace": workspaces.into_iter().map(|(workspace, bucket)| json!({
-            "workspace": workspace,
-            "sessions": bucket.sessions,
-            "live": bucket.live,
-            "priced": bucket.priced,
-            "usage": bucket.usage,
-        })).collect::<Vec<_>>(),
-        "byDay": days,
-    })))
+    let mut body = serde_json::Map::from_iter([
+        ("serverTime".into(), json!(now())),
+        ("tz".into(), json!(format_offset(offset))),
+        (
+            "since".into(),
+            json!(since.and_then(|at| at.format(&Rfc3339).ok())),
+        ),
+        (
+            "totals".into(),
+            json!({
+                "sessions": totals.sessions,
+                "live": totals.live,
+                "archived": archived,
+                "subagents": subagents,
+                "workspaces": workspace_count,
+                "priced": totals.priced,
+                "usage": totals.usage,
+            }),
+        ),
+        (
+            "byAgent".into(),
+            json!(
+                agents
+                    .into_iter()
+                    .map(|(agent, bucket)| json!({
+                        "agent": agent,
+                        "sessions": bucket.sessions,
+                        "live": bucket.live,
+                        "priced": bucket.priced,
+                        "usage": bucket.usage,
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        ),
+        ("byDay".into(), json!(days)),
+    ]);
+    if principal.has_scope(Scope::SESSIONS_METADATA) {
+        body.insert(
+            "byWorkspace".into(),
+            json!(
+                workspaces
+                    .into_iter()
+                    .map(|(workspace, bucket)| json!({
+                        "workspace": workspace,
+                        "sessions": bucket.sessions,
+                        "live": bucket.live,
+                        "priced": bucket.priced,
+                        "usage": bucket.usage,
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    Ok(Json(serde_json::Value::Object(body)))
 }
 
 fn format_offset(offset: time::UtcOffset) -> String {
@@ -616,12 +646,17 @@ pub(super) async fn resolve(
     id: &str,
     origin: Option<&str>,
     source: Option<SourceId>,
+    allow_discovery: bool,
 ) -> Result<SessionSummary, ApiError> {
     let snapshot = app.snapshot.borrow().clone();
     match find(&snapshot.sessions, id, origin, source) {
         Ok(session) => Ok(session),
         Err(miss) => {
-            if miss.status != StatusCode::NOT_FOUND || origin.is_none() || source.is_none() {
+            if !allow_discovery
+                || miss.status != StatusCode::NOT_FOUND
+                || origin.is_none()
+                || source.is_none()
+            {
                 return Err(miss);
             }
             let worker = app.clone();
@@ -645,12 +680,20 @@ pub(super) async fn resolve(
 /// One row, with a status even outside the watched set.
 async fn session(
     State(app): State<Arc<App>>,
+    Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Query(params): Query<SessionQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (origin, source) = qualifiers(&params)?;
     let snapshot = app.snapshot.borrow().clone();
-    let session = resolve(&app, &id, origin.as_deref(), source).await?;
+    let session = resolve(
+        &app,
+        &id,
+        origin.as_deref(),
+        source,
+        principal.is_server_privileged(),
+    )
+    .await?;
     let mut row = snapshot.row(&session);
     if row.status.is_none() {
         let worker = app.clone();
@@ -687,11 +730,19 @@ struct TranscriptResponse<'a> {
 /// The normalized transcript, plus the `redacted` stub field.
 async fn transcript(
     State(app): State<Arc<App>>,
+    Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Query(params): Query<SessionQuery>,
 ) -> Result<Response, ApiError> {
     let (origin, source) = qualifiers(&params)?;
-    let session = resolve(&app, &id, origin.as_deref(), source).await?;
+    let session = resolve(
+        &app,
+        &id,
+        origin.as_deref(),
+        source,
+        principal.is_server_privileged(),
+    )
+    .await?;
     let config_revision = (!session.is_local())
         .then(|| remote::Config::revision(&app.home))
         .flatten();
@@ -1655,7 +1706,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scoped_keys_enforce_per_route_permissions_whoami_stats_redacted_and_audit() {
+    async fn scoped_keys_gate_body_queries_workspace_paths_federation_and_bounded_audit() {
         use crate::storage::keys::{KeyStore, Scope};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1686,7 +1737,7 @@ mod tests {
                     Scope::parse_known(Scope::SESSIONS_READ).unwrap(),
                     Scope::parse_known(Scope::STATS_READ).unwrap(),
                 ],
-                Some(now + time::Duration::days(7)),
+                None,
                 now,
             )
             .unwrap();
@@ -1698,10 +1749,11 @@ mod tests {
             &[],
         );
 
-        let get_with = |uri: &'static str, key: String| {
+        let get_with = |uri: String, key: Option<String>| {
             let app = app.clone();
             async move {
-                let response = call(&app, Method::GET, uri, Some(&format!("Bearer {key}"))).await;
+                let auth = key.map(|k| format!("Bearer {k}"));
+                let response = call(&app, Method::GET, &uri, auth.as_deref()).await;
                 let status = response.status();
                 let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                     .await
@@ -1713,124 +1765,99 @@ mod tests {
             }
         };
 
-        // Missing or bogus key -> 401 everywhere except healthz.
-        assert_eq!(
-            status_of(&app, "/v1/whoami", None).await,
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            status_of(&app, "/v1/stats", None).await,
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            status_of(&app, "/v1/sessions", Some("Bearer llms_bogus")).await,
-            StatusCode::UNAUTHORIZED
-        );
-
-        // Metadata-only key: lists sessions, inspects metadata, discovers whoami,
-        // but gets 403 on transcripts, body: queries, stats, and federation.
-        let (status, body) = get_with("/v1/whoami", meta.plaintext.clone()).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["auth"], "key");
-        assert_eq!(body["id"], meta.record.id);
-        assert_eq!(body["name"], "meta-only");
-        assert_eq!(body["scopes"], json!(["sessions:metadata"]));
-        assert!(body["expiresAt"].is_null());
-
-        assert_eq!(
-            get_with("/v1/sessions", meta.plaintext.clone()).await.0,
-            StatusCode::OK
-        );
-        assert_eq!(
-            get_with("/v1/sessions/dead-2", meta.plaintext.clone())
-                .await
-                .0,
-            StatusCode::OK
-        );
-        assert_eq!(
-            get_with("/v1/hosts", meta.plaintext.clone()).await.0,
-            StatusCode::OK
-        );
+        // `body:` queries require `sessions:read` even on `/v1/sessions`, and
+        // federation endpoints stay restricted to the root server token.
         for denied in [
-            "/v1/sessions/dead-2/transcript",
             "/v1/sessions?q=body:secret",
-            "/v1/stats",
             "/v1/federation/capabilities",
             "/v1/federation/list",
         ] {
-            let (status, _) = get_with(denied, meta.plaintext.clone()).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+            assert_eq!(
+                get_with(denied.into(), Some(meta.plaintext.clone()))
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN,
+                "{denied}"
+            );
         }
 
-        // Stats-only key: reads stats, denied sessions & transcripts.
-        let (status, body) = get_with("/v1/stats", stats_key.plaintext.clone()).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["totals"]["sessions"], 2);
-        assert_eq!(body["totals"]["live"], 1);
-        assert_eq!(body["totals"]["archived"], 1);
-        assert_eq!(body["totals"]["subagents"], 1);
-        assert_eq!(body["byAgent"][0]["agent"], "codex");
-        assert_eq!(
-            get_with("/v1/sessions", stats_key.plaintext.clone())
-                .await
-                .0,
-            StatusCode::FORBIDDEN
-        );
+        // Qualified miss with a scoped key returns 404 from snapshot instead of
+        // invoking federation `discover()` (which would fail 503 without origin-id).
         assert_eq!(
             get_with(
-                "/v1/sessions/dead-2/transcript",
-                stats_key.plaintext.clone()
+                "/v1/sessions/missing?origin=00000000-0000-4000-8000-000000000001&source=codex"
+                    .into(),
+                Some(meta.plaintext.clone()),
             )
             .await
             .0,
-            StatusCode::FORBIDDEN
+            StatusCode::NOT_FOUND
         );
 
-        // Full read key: reads transcripts with `redacted: false`, still denied federation.
-        let (status, body) = get_with("/v1/whoami", full.plaintext.clone()).await;
+        // `stats:read` alone omits `byWorkspace` paths; combined with
+        // `sessions:metadata` includes `byWorkspace`.
+        let (status, stats_only_body) =
+            get_with("/v1/stats".into(), Some(stats_key.plaintext.clone())).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["name"], "grok-digest");
-        assert_eq!(
-            body["scopes"],
-            json!(["sessions:metadata", "sessions:read", "stats:read"])
+        assert_eq!(stats_only_body["totals"]["sessions"], 2);
+        assert_eq!(stats_only_body["totals"]["workspaces"], 1);
+        assert!(
+            stats_only_body.get("byWorkspace").is_none(),
+            "stats-only key must not receive filesystem paths"
         );
-        assert!(body["expiresAt"].is_string());
-
-        let (status, body) =
-            get_with("/v1/sessions/dead-2/transcript", full.plaintext.clone()).await;
+        let (status, full_stats) = get_with("/v1/stats".into(), Some(full.plaintext.clone())).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["title"], "title dead-2");
-        assert_eq!(body["redacted"], false);
+        assert!(full_stats.get("byWorkspace").is_some());
+
+        // Non-ASCII `since` on `/v1/stats` returns 400, never panics.
         assert_eq!(
-            get_with("/v1/federation/capabilities", full.plaintext.clone())
-                .await
-                .0,
-            StatusCode::FORBIDDEN
+            get_with(
+                "/v1/stats?since=7%C3%A9".into(),
+                Some(stats_key.plaintext.clone()),
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
         );
 
-        // Audit log captured requests with key ids and never leaked secrets or query strings.
+        // Unauthenticated fallback 404s and `/v1/healthz` do not write to the audit log.
+        assert_eq!(
+            get_with(format!("/{}", "a".repeat(2048)), None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(get_with("/v1/healthz".into(), None).await.0, StatusCode::OK);
+
+        // Overlong matched API route is truncated in the audit log, and query
+        // strings never appear.
+        let long_id = "x".repeat(600);
+        assert_eq!(
+            get_with(
+                format!("/v1/sessions/{long_id}"),
+                Some(meta.plaintext.clone()),
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+
         let raw_log = std::fs::read_to_string(&audit_path).unwrap();
         assert!(!raw_log.contains(&meta.plaintext));
-        assert!(!raw_log.contains(&stats_key.plaintext));
-        assert!(!raw_log.contains(&full.plaintext));
-        assert!(
-            !raw_log.contains("body:secret"),
-            "query strings stay out of audit log"
-        );
+        assert!(!raw_log.contains("body:secret"));
+        assert!(!raw_log.contains(&"a".repeat(512)));
+        assert!(!raw_log.contains("/v1/healthz"));
         let entries: Vec<serde_json::Value> = raw_log
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert!(entries.iter().any(|entry| {
             entry["key_id"] == meta.record.id
-                && entry["route"] == "/v1/sessions/dead-2/transcript"
+                && entry["route"] == "/v1/sessions"
                 && entry["status"] == 403
                 && entry["reason"] == "missing_scope:sessions:read"
         }));
         assert!(entries.iter().any(|entry| {
-            entry["key_id"] == full.record.id
-                && entry["route"] == "/v1/sessions/dead-2/transcript"
-                && entry["status"] == 200
+            let route = entry["route"].as_str().unwrap_or_default();
+            route.starts_with("/v1/sessions/xxxx") && route.ends_with('…') && route.len() <= 260
         }));
     }
 

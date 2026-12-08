@@ -334,7 +334,7 @@ async fn post_message(
     if message.is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "message is empty"));
     }
-    let session = resolve(&app, &id, origin.as_deref(), source).await?;
+    let session = resolve(&app, &id, origin.as_deref(), source, true).await?;
     // Routing re-proves ownership now, against the kernel and the disk:
     // the poller's scan is a tick old, and a message must never resume a
     // session a live agent opened since — its own transcript or a

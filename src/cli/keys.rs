@@ -65,6 +65,7 @@ pub(super) fn create(home: &Path, args: &CreateKeyArgs) -> Result<()> {
         })
         .transpose()?;
 
+    let _lock = lock_store(home)?;
     let mut store = editable(home)?;
     let minted = store.mint(&args.name, &args.scopes, expires_at, now)?;
     store.save(home)?;
@@ -105,6 +106,7 @@ pub(super) fn create(home: &Path, args: &CreateKeyArgs) -> Result<()> {
 }
 
 pub(super) fn revoke(home: &Path, id: &str) -> Result<()> {
+    let _lock = lock_store(home)?;
     let mut store = editable(home)?;
     let revoked = store.revoke(id)?;
     store.save(home)?;
@@ -116,6 +118,7 @@ pub(super) fn revoke(home: &Path, id: &str) -> Result<()> {
 }
 
 pub(super) fn remove(home: &Path, id: &str) -> Result<()> {
+    let _lock = lock_store(home)?;
     let mut store = editable(home)?;
     let removed = store.remove(id)?;
     store.save(home)?;
@@ -124,6 +127,30 @@ pub(super) fn remove(home: &Path, id: &str) -> Result<()> {
         removed.id, removed.name
     );
     Ok(())
+}
+
+/// Serialize concurrent CLI edits to `api-keys.json` with an advisory lock on
+/// a sibling `.lock` file so overlapping `create`/`revoke` calls never lose an
+/// update.
+fn lock_store(home: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut lock_path = KeyStore::default_path(home).into_os_string();
+    lock_path.push(".lock");
+    let lock_path = std::path::PathBuf::from(lock_path);
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(llm_sessions::error::io(parent))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(llm_sessions::error::io(&lock_path))?;
+    file.lock().map_err(llm_sessions::error::io(&lock_path))?;
+    Ok(file)
 }
 
 /// The current store, refusing to rewrite a file it could not parse so a

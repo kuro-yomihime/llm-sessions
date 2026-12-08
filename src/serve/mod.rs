@@ -226,10 +226,8 @@ async fn serve(
         deliveries
     });
 
-    if !address.ip().to_canonical().is_loopback() {
-        eprintln!(
-            "llm-sessions: warning: binding non-loopback address {address} without TLS; put a TLS reverse proxy in front"
-        );
+    if let Some(warning) = non_loopback_warning(address) {
+        eprintln!("{warning}");
     }
     let host = config.host_name.clone().unwrap_or_else(system_hostname);
     let auth_label = match (&auth, has_active_keys) {
@@ -344,6 +342,15 @@ async fn shutdown_signal() {
     }
 }
 
+/// Warning line printed at startup when listening off loopback.
+fn non_loopback_warning(address: SocketAddr) -> Option<String> {
+    (!address.ip().to_canonical().is_loopback()).then(|| {
+        format!(
+            "llm-sessions: warning: binding non-loopback address {address} without TLS; put a TLS reverse proxy in front"
+        )
+    })
+}
+
 /// This machine's name, lowercased, for `/v1/healthz`.
 fn system_hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
@@ -352,4 +359,21 @@ fn system_hostname() -> String {
         .map(|name| name.trim().to_lowercase())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "localhost".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_loopback_warning_fires_only_off_loopback() {
+        for loopback in ["127.0.0.1:8787", "[::1]:8787", "[::ffff:127.0.0.1]:8787"] {
+            assert_eq!(non_loopback_warning(loopback.parse().unwrap()), None);
+        }
+        for exposed in ["0.0.0.0:8787", "[::]:8787", "192.168.1.5:8787"] {
+            let warning = non_loopback_warning(exposed.parse().unwrap()).unwrap();
+            assert!(warning.contains("non-loopback"), "{warning}");
+            assert!(warning.contains(exposed), "{warning}");
+        }
+    }
 }
