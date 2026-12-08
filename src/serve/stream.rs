@@ -18,7 +18,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::sync::watch;
 
 use super::poll::Snapshot;
-use crate::storage::keys::WatchedKeys;
+use crate::storage::keys::{Scope, WatchedKeys};
 
 const DEBOUNCE: Duration = Duration::from_millis(500);
 const PING_EVERY: Duration = Duration::from_secs(20);
@@ -45,9 +45,9 @@ pub(super) async fn push(
     key_guard: Option<(Arc<WatchedKeys>, String)>,
 ) {
     let still_active = || {
-        key_guard
-            .as_ref()
-            .is_none_or(|(keys, id)| keys.is_key_active(id, OffsetDateTime::now_utc()))
+        key_guard.as_ref().is_none_or(|(keys, id)| {
+            keys.key_still_allows(id, Scope::SESSIONS_METADATA, OffsetDateTime::now_utc())
+        })
     };
     let mut sent = rx.borrow_and_update().clone();
     if send(&mut socket, snapshot_frame(&sent)).await.is_err() {
