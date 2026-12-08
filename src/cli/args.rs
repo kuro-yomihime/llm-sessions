@@ -408,12 +408,13 @@ const MAX_STATUS_WINDOW_HOURS: u64 = 100 * 365 * 24;
     Read-only by construction: without --allow-insert no route archives,\n\
     indexes, edits hosts, or reaches a terminal. Clients send\n\
     `Authorization: Bearer KEY_OR_TOKEN`; /v1/stream also takes `?token=`.\n\
-    Mint scoped keys with `llm-sessions keys create`; revocations take\n\
-    effect immediately on HTTP (open streams close within 20 s) without\n\
-    restarting serve. Every matched authenticated API route is logged to\n\
-    the local audit log ($XDG_STATE_HOME/llm-sessions/api-audit.jsonl);\n\
-    public /v1/healthz, /, CORS preflights, and unmatched 404s are excluded.\n\
-    There is no TLS: off loopback, put a TLS reverse proxy in front.\n\n\
+    Mint scoped keys with `llm-sessions keys create`; HTTP revocations take\n\
+    effect immediately without restarting serve, and open streams re-verify\n\
+    on each snapshot and periodic 20 s ping. Every matched authenticated API\n\
+    route is logged to the local audit log ($XDG_STATE_HOME/llm-sessions/\n\
+    api-audit.jsonl); public /v1/healthz, /, CORS preflights, and unmatched\n\
+    404s are excluded. There is no TLS: off loopback, put a TLS reverse proxy\n\
+    in front.\n\n\
     Browser pages on another origin need --cors-origin; preflights from a\n\
     listed origin are answered without credentials, every other request\n\
     still needs them.\n\n\

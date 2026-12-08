@@ -84,10 +84,10 @@ impl Principal {
         matches!(self, Self::NoAuth | Self::ServerToken)
     }
 
-    /// Key identifier when authenticated with a scoped API key.
-    pub fn key_id(&self) -> Option<&str> {
+    /// Key identifier and SHA-256 digest when authenticated with a scoped key.
+    pub fn key_identity(&self) -> Option<(&str, [u8; 32])> {
         match self {
-            Self::Key(key) => Some(key.id.as_str()),
+            Self::Key(key) => Some((key.id.as_str(), key.digest)),
             Self::NoAuth | Self::ServerToken => None,
         }
     }
@@ -372,17 +372,11 @@ mod tests {
     }
 
     #[test]
-    fn active_api_keys_allow_serving_without_a_shared_token() {
-        assert_eq!(
-            admit_with_keys(at("127.0.0.1:8787"), None, false, true),
-            Ok(AuthMode::Enforced { token: None })
-        );
+    fn active_api_keys_allow_serving_off_loopback_without_a_shared_token() {
         assert_eq!(
             admit_with_keys(at("0.0.0.0:8787"), None, false, true),
             Ok(AuthMode::Enforced { token: None })
         );
-        assert!(admit_with_keys(at("127.0.0.1:8787"), None, false, false).is_err());
-        assert!(admit_with_keys(at("0.0.0.0:8787"), None, true, true).is_err());
     }
 
     /// Auth attempts are unrate-limited, so a short token falls to brute

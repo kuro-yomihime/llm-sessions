@@ -19,6 +19,7 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::middleware::Next;
@@ -26,9 +27,7 @@ use axum::response::Response;
 use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tokio::sync::mpsc;
-#[cfg(test)]
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use super::router::App;
 
@@ -92,7 +91,6 @@ struct AuditEntry<'a> {
 
 enum AuditMessage {
     Write(String),
-    #[cfg(test)]
     Flush(oneshot::Sender<()>),
 }
 
@@ -139,7 +137,6 @@ impl AuditLog {
                                 warned = false;
                             }
                         }
-                        #[cfg(test)]
                         AuditMessage::Flush(done) => {
                             let _ = done.send(());
                         }
@@ -181,16 +178,34 @@ impl AuditLog {
         }
     }
 
-    /// Wait until all previously enqueued audit entries have been written.
-    #[cfg(test)]
-    pub(super) async fn flush(&self) {
+    /// Wait until previously enqueued audit entries have been written, bounded
+    /// by `timeout` (used on graceful shutdown and in tests).
+    pub(super) async fn drain(&self, timeout: Duration) {
         let Some(sink) = &self.sink else {
             return;
         };
         let (tx, rx) = oneshot::channel();
-        if sink.tx.send(AuditMessage::Flush(tx)).await.is_ok() {
-            let _ = rx.await;
+        let queued = tokio::time::timeout(timeout, sink.tx.send(AuditMessage::Flush(tx))).await;
+        match queued {
+            Ok(Ok(())) => {
+                if tokio::time::timeout(timeout, rx).await.is_err() {
+                    eprintln!(
+                        "llm-sessions: audit log drain timed out; recent entries may be lost"
+                    );
+                }
+            }
+            Ok(Err(_)) => {}
+            Err(_) => {
+                eprintln!(
+                    "llm-sessions: audit log queue full on shutdown; queued entries may be lost"
+                );
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn flush(&self) {
+        self.drain(Duration::from_secs(5)).await;
     }
 }
 
@@ -204,6 +219,11 @@ fn append_line(path: &Path, line: &[u8], max_bytes: u64) -> std::io::Result<()> 
     if let Ok(meta) = std::fs::metadata(path)
         && meta.len().saturating_add(line.len() as u64) > max_bytes
     {
+        // Tighten an insecure existing file BEFORE rotating so `.1` is never
+        // archived world-readable.
+        if (meta.permissions().mode() & 0o077) != 0 {
+            std::fs::set_permissions(path, Permissions::from_mode(AUDIT_FILE_MODE))?;
+        }
         let mut rotated = path.as_os_str().to_os_string();
         rotated.push(".1");
         // Propagate rotation errors rather than appending past the size cap.
@@ -323,6 +343,26 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             before,
             "failed rotation must not append past the size cap"
+        );
+        // First append triggering immediate rotation on an insecure pre-existing
+        // file must tighten the archived `.1` file to 0600 too.
+        let insecure_rotate = dir.path().join("rotate-first.jsonl");
+        std::fs::write(&insecure_rotate, "1234567890\n").unwrap();
+        std::fs::set_permissions(&insecure_rotate, Permissions::from_mode(0o644)).unwrap();
+        append_line(&insecure_rotate, b"next\n", 12).unwrap();
+        let archived = dir.path().join("rotate-first.jsonl.1");
+        assert_eq!(
+            std::fs::metadata(&archived).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "rotated archive must be owner-only"
+        );
+        assert_eq!(
+            std::fs::metadata(&insecure_rotate)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
         );
     }
 }
