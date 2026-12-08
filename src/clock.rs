@@ -65,6 +65,29 @@ fn relative_since(spec: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
     now.checked_sub(duration)
 }
 
+/// Parse a future deadline: `<number>m`, `<number>h`, `<number>d`, `<number>w`,
+/// `<number>y` (365 days), or an RFC3339 timestamp, relative to `now`.
+pub fn parse_until(spec: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
+    relative_until(spec, now).or_else(|| OffsetDateTime::parse(spec, &Rfc3339).ok())
+}
+
+fn relative_until(spec: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
+    let (number, unit) = spec.split_at(spec.len().checked_sub(1)?);
+    let number = number.parse::<i64>().ok()?;
+    if number <= 0 {
+        return None;
+    }
+    let duration = match unit {
+        "m" => Duration::minutes(number),
+        "h" => Duration::hours(number),
+        "d" => Duration::days(number),
+        "w" => Duration::weeks(number),
+        "y" => Duration::days(number.checked_mul(365)?),
+        _ => return None,
+    };
+    now.checked_add(duration)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +109,24 @@ mod tests {
             OffsetDateTime::parse("2026-09-01T12:00:00Z", &Rfc3339).ok()
         );
         assert_eq!(parse_since("later", now), None);
+    }
+
+    #[test]
+    fn parse_until_accepts_positive_relative_and_rfc3339_specs() {
+        let now = OffsetDateTime::parse("2026-09-10T15:30:00Z", &Rfc3339).unwrap();
+
+        assert_eq!(parse_until("30m", now), Some(now + Duration::minutes(30)));
+        assert_eq!(parse_until("24h", now), Some(now + Duration::hours(24)));
+        assert_eq!(parse_until("7d", now), Some(now + Duration::days(7)));
+        assert_eq!(parse_until("2w", now), Some(now + Duration::weeks(2)));
+        assert_eq!(parse_until("1y", now), Some(now + Duration::days(365)));
+        assert_eq!(
+            parse_until("2027-01-01T00:00:00Z", now),
+            OffsetDateTime::parse("2027-01-01T00:00:00Z", &Rfc3339).ok()
+        );
+        for bad in ["0d", "-1d", "later", "", "7x"] {
+            assert_eq!(parse_until(bad, now), None, "{bad}");
+        }
     }
 
     #[test]

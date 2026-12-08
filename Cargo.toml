@@ -39,7 +39,7 @@ default = ["serve", "http", "dashboard"]
 # `llm-sessions serve`: the read-only HTTP/WebSocket API. Pulls in tokio and
 # axum; `--no-default-features` builds the TUI and CLI without them, and CI
 # keeps that lean build green.
-serve = ["dep:axum", "dep:tokio", "clap/env"]
+serve = ["dep:axum", "dep:tokio", "dep:sha2", "clap/env"]
 # Federation and agent gateway clients; independent of the HTTP server.
 http = ["dep:reqwest", "dep:tungstenite", "dep:base64", "dep:sha2", "dep:ed25519-dalek"]
 # `serve --dashboard`: a single self-contained web page (assets/
