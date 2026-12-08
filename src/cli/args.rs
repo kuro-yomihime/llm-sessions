@@ -52,41 +52,46 @@ pub enum Command {
     /// Summarize recorded spend.
     #[command(display_order = 7)]
     Usage(UsageArgs),
-    /// Serve this machine's sessions over a read-only, token-authenticated
-    /// HTTP and WebSocket API.
+    /// Serve this machine's sessions over a read-only, token- or scoped-key-
+    /// authenticated HTTP and WebSocket API.
     #[cfg(feature = "serve")]
     #[command(display_order = 8)]
     Serve(ServeArgs),
+    /// Manage scoped API keys for `llm-sessions serve` (api-keys.json).
+    /// Bare `llm-sessions keys` lists configured keys without secrets.
+    #[cfg(feature = "serve")]
+    #[command(display_order = 9)]
+    Keys(KeysArgs),
     /// Build or update the full-text search index. Indexes local sessions
     /// only: fetching remote bodies would mean one ssh per session.
-    #[command(display_order = 9)]
+    #[command(display_order = 10)]
     Index(IndexArgs),
     /// Inspect this machine's discovered stores and scan costs. Remote
     /// machines are `llm-sessions hosts`.
-    #[command(display_order = 10)]
+    #[command(display_order = 11)]
     Sources(SourcesArgs),
     /// Show, add, remove, or refresh remote hosts (hosts.json). Bare
     /// `llm-sessions hosts` lists every configured host with its pinned
     /// origin and probes it, so one command answers "is my fleet reachable
     /// and which transport will it use".
-    #[command(display_order = 11)]
+    #[command(display_order = 12)]
     Hosts(HostsArgs),
     /// Report orphaned processes, dead paths, and stale caches.
-    #[command(display_order = 12)]
+    #[command(display_order = 13)]
     Doctor(DoctorArgs),
     /// List, silence, or unsilence warnings (warnings.json). A silenced
     /// entry hides every warning containing it from the TUI, stderr, and
     /// serve's log; doctor and machine output still show everything.
-    #[command(display_order = 13)]
+    #[command(display_order = 14)]
     Warnings(WarningsArgs),
     /// Archive or unarchive sessions by id.
-    #[command(display_order = 14)]
+    #[command(display_order = 15)]
     Archive(ArchiveArgs),
     /// Print a shell completion script.
-    #[command(display_order = 15)]
+    #[command(display_order = 16)]
     Completions(CompletionsArgs),
     /// Print the roff man page.
-    #[command(display_order = 16)]
+    #[command(display_order = 17)]
     Man,
     /// Print this instance's stable federation identity.
     Origin {
@@ -387,23 +392,29 @@ const MAX_STATUS_WINDOW_HOURS: u64 = 100 * 365 * 24;
 #[derive(Clone, clap::Args)]
 #[command(after_long_help = "Routes, all GET:\n  \
     /v1/healthz                    liveness probe, no token; `insert` says whether messages are accepted\n  \
-    /v1/sessions?q=QUERY&limit=N   rows as `list --json`, plus a derived `status`\n  \
-    /v1/sessions/ID                one row; ID may be a unique prefix\n  \
-    /v1/sessions/ID/transcript     the bytes of `show ID --json`\n  \
-    /v1/federation/capabilities    this server's stable origin identity\n  \
-    /v1/federation/list?path=P&hops=H   guarded federation discovery (see --federate)\n  \
-    /v1/stream                     WebSocket: live and recent rows, pushed on change\n\n\
-    With --allow-insert, also:\n  \
+    /v1/whoami                     authenticated caller name, id, scopes, and expiry\n  \
+    /v1/sessions?q=QUERY&limit=N   rows as `list --json`, plus a derived `status` (sessions:metadata; body: needs sessions:read)\n  \
+    /v1/sessions/ID                one row; ID may be a unique prefix (sessions:metadata)\n  \
+    /v1/sessions/ID/transcript     normalized transcript plus `redacted` flag (sessions:read)\n  \
+    /v1/stats?since=&tz=           aggregate session counts and usage (stats:read)\n  \
+    /v1/hosts                      known host labels (sessions:metadata)\n  \
+    /v1/federation/capabilities    this server's stable origin identity (server token)\n  \
+    /v1/federation/list?path=P&hops=H   guarded federation discovery (server token; see --federate)\n  \
+    /v1/stream                     WebSocket: live and recent rows, pushed on change (sessions:metadata)\n\n\
+    With --allow-insert, also (server token only):\n  \
     POST /v1/sessions/ID/messages  {\"message\": TEXT}: send one message as the TUI's `i` does;\n  \
                                    202 with a delivery record, the answer lands in the transcript\n  \
     /v1/deliveries, /v1/deliveries/ID   what became of each sent message\n\n\
     Read-only by construction: without --allow-insert no route archives,\n\
     indexes, edits hosts, or reaches a terminal. Clients send\n\
-    `Authorization: Bearer TOKEN`; /v1/stream also takes `?token=TOKEN`.\n\
+    `Authorization: Bearer KEY_OR_TOKEN`; /v1/stream also takes `?token=`.\n\
+    Mint scoped keys with `llm-sessions keys create`; revocations take\n\
+    effect immediately without restarting serve. Every request is logged\n\
+    to the local audit log ($XDG_STATE_HOME/llm-sessions/api-audit.jsonl).\n\
     There is no TLS: off loopback, put a TLS reverse proxy in front.\n\n\
     Browser pages on another origin need --cors-origin; preflights from a\n\
-    listed origin are answered without the token, every other request\n\
-    still needs it.\n\n\
+    listed origin are answered without credentials, every other request\n\
+    still needs them.\n\n\
     Federation is opt-in: without --federate the server lists this machine\n\
     only and never contacts a peer, even with hosts configured.")]
 pub struct ServeArgs {
@@ -411,7 +422,8 @@ pub struct ServeArgs {
     #[arg(long, env = "LLMS_BIND", default_value = "127.0.0.1:8787")]
     pub bind: std::net::SocketAddr,
 
-    /// Shared secret clients must present. Required unless --no-auth; at
+    /// Shared secret clients must present. Required unless active API keys
+    /// are configured (`llm-sessions keys create`) or --no-auth is set; at
     /// least 16 characters.
     #[arg(long, env = "LLMS_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
@@ -450,7 +462,7 @@ pub struct ServeArgs {
     pub federate: bool,
 
     /// Let browser pages on this origin (scheme, host, optional port) call
-    /// the API. Repeatable; needs --token; no wildcard.
+    /// the API. Repeatable; needs auth; no wildcard.
     #[arg(long = "cors-origin", value_name = "ORIGIN",
           value_parser = llm_sessions::serve::parse_origin, conflicts_with = "no_auth")]
     pub cors_origins: Vec<String>,
@@ -460,6 +472,11 @@ pub struct ServeArgs {
     /// --token; refused under --read-only.
     #[arg(long, conflicts_with = "no_auth")]
     pub allow_insert: bool,
+
+    /// JSONL file where every API request is audited
+    /// [default: $XDG_STATE_HOME/llm-sessions/api-audit.jsonl].
+    #[arg(long, value_name = "PATH")]
+    pub audit_log: Option<PathBuf>,
 
     /// Also serve the web dashboard at `/`. The page holds no data; open
     /// it as /#token=TOKEN and it calls the API with that token.
@@ -486,11 +503,78 @@ impl std::fmt::Debug for ServeArgs {
             .field("query", &self.query)
             .field("federate", &self.federate)
             .field("cors_origins", &self.cors_origins)
-            .field("allow_insert", &self.allow_insert);
+            .field("allow_insert", &self.allow_insert)
+            .field("audit_log", &self.audit_log);
         #[cfg(feature = "dashboard")]
         debug.field("dashboard", &self.dashboard);
         debug.finish()
     }
+}
+
+#[cfg(feature = "serve")]
+#[derive(Debug, Clone, clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct KeysArgs {
+    /// Emit configured keys (without hashes) as JSON.
+    #[arg(long)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Option<KeysCommand>,
+}
+
+#[cfg(feature = "serve")]
+#[derive(Debug, Clone, Subcommand)]
+pub enum KeysCommand {
+    /// Mint a new scoped API key. Prints the plaintext key once; stores only its hash.
+    Create(CreateKeyArgs),
+    /// Disable a key by id (or unique prefix). Takes effect immediately without restarting serve.
+    Revoke {
+        /// Key id, or a unique prefix of one.
+        id: String,
+    },
+    /// Permanently remove a key record by id (or unique prefix).
+    #[command(alias = "rm")]
+    Remove {
+        /// Key id, or a unique prefix of one.
+        id: String,
+    },
+}
+
+#[cfg(feature = "serve")]
+#[derive(Debug, Clone, clap::Args)]
+pub struct CreateKeyArgs {
+    /// Human-readable label for this key (e.g. `grok-digest`).
+    pub name: String,
+
+    /// Permission scope(s) to grant. Repeatable or comma-separated:
+    /// `sessions:metadata`, `sessions:read`, `stats:read`.
+    #[arg(
+        long = "scope",
+        value_name = "SCOPE",
+        required = true,
+        value_delimiter = ',',
+        value_parser = parse_scope
+    )]
+    pub scopes: Vec<llm_sessions::storage::keys::Scope>,
+
+    /// Optional expiration: e.g. `24h`, `7d`, `30d`, `2w`, `1y`, or an RFC 3339 timestamp.
+    #[arg(long, value_name = "SPEC")]
+    pub expires: Option<String>,
+
+    /// Emit the created key and metadata as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[cfg(feature = "serve")]
+fn parse_scope(value: &str) -> Result<llm_sessions::storage::keys::Scope, String> {
+    llm_sessions::storage::keys::Scope::parse_known(value).ok_or_else(|| {
+        format!(
+            "unknown scope; one of: {}",
+            llm_sessions::storage::keys::Scope::KNOWN.join(", ")
+        )
+    })
 }
 
 /// An agent name, checked when arguments are parsed so an unknown one is
@@ -664,6 +748,7 @@ mod tests {
             federate: false,
             cors_origins: Vec::new(),
             allow_insert: false,
+            audit_log: None,
             #[cfg(feature = "dashboard")]
             dashboard: false,
         };
