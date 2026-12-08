@@ -1,15 +1,23 @@
 //! Local append-only JSONL audit log for `llm-sessions serve`.
 //!
-//! Every matched API route records timestamp, method, bounded path (never the
-//! query string, so `?token=` and search terms never hit disk), HTTP status,
-//! auth kind, key id/name when a scoped key matched, and any auth/scope denial
-//! reason. Writes run on a blocking thread and rotate at [`MAX_LOG_BYTES`] so
-//! the log cannot stall async workers or grow without bound.
+//! Every matched authenticated API route records timestamp, method, bounded
+//! path (never the query string, so `?token=` and search terms never hit disk),
+//! HTTP status, auth kind, key id/name when a scoped key matched, and any
+//! auth/scope denial reason. Public `/v1/healthz`, `/`, CORS preflights, and
+//! unmatched 404 fallback requests are excluded.
+//!
+//! Writes flow through one dedicated writer thread fed by a bounded channel
+//! (`AUDIT_QUEUE_CAPACITY`), so audit I/O never occupies Tokio's shared
+//! blocking pool or stalls HTTP responses. Under overload, entries beyond the
+//! channel bound are dropped with an atomic counter and stderr warning.
+//! Files rotate at `MAX_LOG_BYTES` (propagating rotation errors instead of
+//! appending past the cap) and enforce mode `0600` even on pre-existing files.
 
-use std::fs::OpenOptions;
+use std::fs::{OpenOptions, Permissions};
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::extract::{Request, State};
@@ -18,6 +26,9 @@ use axum::response::Response;
 use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use tokio::sync::mpsc;
+#[cfg(test)]
+use tokio::sync::oneshot;
 
 use super::router::App;
 
@@ -30,6 +41,9 @@ const MAX_ROUTE_BYTES: usize = 256;
 /// Rotate `api-audit.jsonl` to `api-audit.jsonl.1` once it reaches 10 MiB,
 /// bounding total disk usage to ~20 MiB.
 const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Bounded queue feeding the dedicated audit writer thread.
+const AUDIT_QUEUE_CAPACITY: usize = 1024;
 
 /// Per-request mutable audit details populated by auth and scope layers.
 #[derive(Default)]
@@ -76,16 +90,22 @@ struct AuditEntry<'a> {
     reason: Option<&'a str>,
 }
 
-struct WriterState {
-    path: PathBuf,
-    warned: bool,
+enum AuditMessage {
+    Write(String),
+    #[cfg(test)]
+    Flush(oneshot::Sender<()>),
+}
+
+struct Sink {
+    tx: mpsc::Sender<AuditMessage>,
+    dropped: AtomicU64,
 }
 
 /// Append-only JSONL audit sink. `None` disables disk writes (e.g. `--read-only`
 /// or unit tests).
 #[derive(Default)]
 pub(super) struct AuditLog {
-    writer: Option<Arc<Mutex<WriterState>>>,
+    sink: Option<Sink>,
 }
 
 impl AuditLog {
@@ -95,45 +115,86 @@ impl AuditLog {
     }
 
     pub fn to_file(path: PathBuf) -> Self {
-        Self {
-            writer: Some(Arc::new(Mutex::new(WriterState {
-                path,
-                warned: false,
-            }))),
+        Self::to_file_with_limit(path, MAX_LOG_BYTES)
+    }
+
+    fn to_file_with_limit(path: PathBuf, max_bytes: u64) -> Self {
+        let (tx, mut rx) = mpsc::channel::<AuditMessage>(AUDIT_QUEUE_CAPACITY);
+        let spawned = std::thread::Builder::new()
+            .name("llms-audit".into())
+            .spawn(move || {
+                let mut warned = false;
+                while let Some(message) = rx.blocking_recv() {
+                    match message {
+                        AuditMessage::Write(line) => {
+                            if let Err(error) = append_line(&path, line.as_bytes(), max_bytes) {
+                                if !warned {
+                                    eprintln!(
+                                        "llm-sessions: audit log {} failed: {error}",
+                                        path.display()
+                                    );
+                                    warned = true;
+                                }
+                            } else {
+                                warned = false;
+                            }
+                        }
+                        #[cfg(test)]
+                        AuditMessage::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => Self {
+                sink: Some(Sink {
+                    tx,
+                    dropped: AtomicU64::new(0),
+                }),
+            },
+            Err(error) => {
+                eprintln!("llm-sessions: starting audit writer failed: {error}");
+                Self { sink: None }
+            }
         }
     }
 
     pub fn disabled() -> Self {
-        Self { writer: None }
+        Self { sink: None }
     }
 
-    async fn record(&self, entry: &AuditEntry<'_>) {
-        let Some(mutex) = self.writer.as_ref().map(Arc::clone) else {
+    fn record(&self, entry: &AuditEntry<'_>) {
+        let Some(sink) = &self.sink else {
             return;
         };
         let Ok(mut line) = serde_json::to_string(entry) else {
             return;
         };
         line.push('\n');
-        let _ = tokio::task::spawn_blocking(move || {
-            let mut state = mutex.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Err(error) = append_line(&state.path, line.as_bytes()) {
-                if !state.warned {
-                    eprintln!(
-                        "llm-sessions: audit log {} failed: {error}",
-                        state.path.display()
-                    );
-                    state.warned = true;
-                }
-            } else {
-                state.warned = false;
+        if let Err(mpsc::error::TrySendError::Full(_)) = sink.tx.try_send(AuditMessage::Write(line))
+        {
+            let count = sink.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if count == 1 || count.is_power_of_two() {
+                eprintln!("llm-sessions: audit log queue full; dropped {count} entry/entries");
             }
-        })
-        .await;
+        }
+    }
+
+    /// Wait until all previously enqueued audit entries have been written.
+    #[cfg(test)]
+    pub(super) async fn flush(&self) {
+        let Some(sink) = &self.sink else {
+            return;
+        };
+        let (tx, rx) = oneshot::channel();
+        if sink.tx.send(AuditMessage::Flush(tx)).await.is_ok() {
+            let _ = rx.await;
+        }
     }
 }
 
-fn append_line(path: &Path, line: &[u8]) -> std::io::Result<()> {
+fn append_line(path: &Path, line: &[u8], max_bytes: u64) -> std::io::Result<()> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -141,17 +202,24 @@ fn append_line(path: &Path, line: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     if let Ok(meta) = std::fs::metadata(path)
-        && meta.len().saturating_add(line.len() as u64) > MAX_LOG_BYTES
+        && meta.len().saturating_add(line.len() as u64) > max_bytes
     {
         let mut rotated = path.as_os_str().to_os_string();
         rotated.push(".1");
-        let _ = std::fs::rename(path, PathBuf::from(rotated));
+        // Propagate rotation errors rather than appending past the size cap.
+        std::fs::rename(path, PathBuf::from(rotated))?;
     }
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(AUDIT_FILE_MODE)
         .open(path)?;
+    // `OpenOptions::mode` applies only on creation; tighten any pre-existing
+    // file whose permissions expose key/session ids to group or other users.
+    let mode = file.metadata()?.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        file.set_permissions(Permissions::from_mode(AUDIT_FILE_MODE))?;
+    }
     file.write_all(line)
 }
 
@@ -168,7 +236,8 @@ fn truncate_route(path: &str) -> String {
 
 /// Record every matched authenticated API request after its response status is
 /// known. Attached as a `route_layer` on API routes so unauthenticated 404
-/// scanner traffic and `/v1/healthz` probes cannot fill the audit log.
+/// scanner traffic, `/v1/healthz` probes, and CORS preflights cannot fill the
+/// audit log.
 pub(super) async fn log_request(
     State(app): State<Arc<App>>,
     mut request: Request,
@@ -209,7 +278,7 @@ pub(super) async fn log_request(
         key_name: key_name.as_deref(),
         reason: reason.as_deref(),
     };
-    app.audit.record(&entry).await;
+    app.audit.record(&entry);
     response
 }
 
@@ -223,5 +292,37 @@ mod tests {
         let truncated = truncate_route(&long);
         assert!(truncated.ends_with('…'));
         assert!(truncated.len() <= MAX_ROUTE_BYTES + '…'.len_utf8());
+    }
+
+    #[test]
+    fn audit_log_tightens_existing_permissions_rotates_and_refuses_to_append_on_rotation_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api-audit.jsonl");
+
+        // Pre-existing world-readable file is tightened to 0600 on append.
+        std::fs::write(&path, "old\n").unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        append_line(&path, b"new\n", 1024).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Exceeding `max_bytes` rotates cleanly to `.1`.
+        append_line(&path, b"rotated-entry\n", 12).unwrap();
+        let rotated = dir.path().join("api-audit.jsonl.1");
+        assert!(rotated.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "rotated-entry\n");
+
+        // A failing rotation (unusable `.1` destination) errors instead of
+        // silently growing past the cap.
+        std::fs::remove_file(&rotated).unwrap();
+        std::fs::create_dir_all(&rotated).unwrap();
+        std::fs::write(rotated.join("blocker"), b"x").unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(append_line(&path, b"over-cap\n", 12).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "failed rotation must not append past the size cap"
+        );
     }
 }

@@ -22,6 +22,9 @@ use crate::storage::keys::{Scope, WatchedKeys};
 
 const DEBOUNCE: Duration = Duration::from_millis(500);
 const PING_EVERY: Duration = Duration::from_secs(20);
+/// Cap each WebSocket frame write so a stalled client cannot block the ping
+/// and key-revocation check indefinitely.
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn server_time() -> String {
     OffsetDateTime::now_utc()
@@ -29,12 +32,12 @@ fn server_time() -> String {
         .unwrap_or_default()
 }
 
-/// `watched` is already a serialized JSON array.
-fn snapshot_frame(snapshot: &Snapshot) -> String {
+/// `watched` / `watched_metadata` is already a serialized JSON array.
+fn snapshot_frame(snapshot: &Snapshot, include_content: bool) -> String {
     format!(
         r#"{{"type":"snapshot","serverTime":"{}","sessions":{}}}"#,
         server_time(),
-        snapshot.watched
+        snapshot.watched_payload(include_content)
     )
 }
 
@@ -42,6 +45,7 @@ pub(super) async fn push(
     mut socket: WebSocket,
     mut rx: watch::Receiver<Arc<Snapshot>>,
     mut stopped: watch::Receiver<bool>,
+    include_content: bool,
     key_guard: Option<(Arc<WatchedKeys>, String)>,
 ) {
     let still_active = || {
@@ -49,8 +53,12 @@ pub(super) async fn push(
             keys.key_still_allows(id, Scope::SESSIONS_METADATA, OffsetDateTime::now_utc())
         })
     };
+    if !still_active() {
+        close(&mut socket).await;
+        return;
+    }
     let mut sent = rx.borrow_and_update().clone();
-    if send(&mut socket, snapshot_frame(&sent)).await.is_err() {
+    if !send(&mut socket, snapshot_frame(&sent, include_content)).await {
         return;
     }
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
@@ -63,12 +71,12 @@ pub(super) async fn push(
                 // Trailing debounce: changes inside the window coalesce.
                 tokio::time::sleep(DEBOUNCE).await;
                 if !still_active() {
-                    let _ = socket.send(Message::Close(None)).await;
+                    close(&mut socket).await;
                     return;
                 }
                 let latest = rx.borrow_and_update().clone();
-                if latest.watched != sent.watched {
-                    if send(&mut socket, snapshot_frame(&latest)).await.is_err() {
+                if latest.watched_payload(include_content) != sent.watched_payload(include_content) {
+                    if !send(&mut socket, snapshot_frame(&latest, include_content)).await {
                         return;
                     }
                     sent = latest;
@@ -76,11 +84,11 @@ pub(super) async fn push(
             }
             _ = ping.tick() => {
                 if !still_active() {
-                    let _ = socket.send(Message::Close(None)).await;
+                    close(&mut socket).await;
                     return;
                 }
                 let frame = format!(r#"{{"type":"ping","serverTime":"{}"}}"#, server_time());
-                if send(&mut socket, frame).await.is_err() {
+                if !send(&mut socket, frame).await {
                     return;
                 }
             }
@@ -89,13 +97,20 @@ pub(super) async fn push(
                 Some(Ok(_)) => {}
             },
             _ = stopped.changed() => {
-                let _ = socket.send(Message::Close(None)).await;
+                close(&mut socket).await;
                 return;
             }
         }
     }
 }
 
-async fn send(socket: &mut WebSocket, frame: String) -> Result<(), axum::Error> {
-    socket.send(Message::Text(frame.into())).await
+async fn send(socket: &mut WebSocket, frame: String) -> bool {
+    matches!(
+        tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Text(frame.into()))).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn close(socket: &mut WebSocket) {
+    let _ = tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Close(None))).await;
 }

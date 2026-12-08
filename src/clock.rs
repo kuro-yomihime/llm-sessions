@@ -51,18 +51,7 @@ pub fn parse_since(spec: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
 }
 
 fn relative_since(spec: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
-    let unit_at = spec.char_indices().last()?.0;
-    let (number, unit) = spec.split_at(unit_at);
-    let number = number.parse::<i64>().ok()?;
-    if number < 0 {
-        return None;
-    }
-    let duration = match unit {
-        "d" => Duration::days(number),
-        "h" => Duration::hours(number),
-        "w" => Duration::weeks(number),
-        _ => return None,
-    };
+    let duration = parse_relative_duration(spec, true)?;
     now.checked_sub(duration)
 }
 
@@ -73,21 +62,29 @@ pub fn parse_until(spec: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
 }
 
 fn relative_until(spec: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
+    let duration = parse_relative_duration(spec, false)?;
+    now.checked_add(duration)
+}
+
+/// Convert a relative duration spec (`<N><unit>`) to [`Duration`] via checked
+/// seconds arithmetic so oversized integers never panic inside `time`.
+fn parse_relative_duration(spec: &str, past: bool) -> Option<Duration> {
     let unit_at = spec.char_indices().last()?.0;
     let (number, unit) = spec.split_at(unit_at);
     let number = number.parse::<i64>().ok()?;
-    if number <= 0 {
+    if (past && number < 0) || (!past && number <= 0) {
         return None;
     }
-    let duration = match unit {
-        "m" => Duration::minutes(number),
-        "h" => Duration::hours(number),
-        "d" => Duration::days(number),
-        "w" => Duration::weeks(number),
-        "y" => Duration::days(number.checked_mul(365)?),
+    let unit_secs: i64 = match (past, unit) {
+        (false, "m") => 60,
+        (_, "h") => 3_600,
+        (_, "d") => 86_400,
+        (_, "w") => 7 * 86_400,
+        (false, "y") => 365 * 86_400,
         _ => return None,
     };
-    now.checked_add(duration)
+    let secs = number.checked_mul(unit_secs)?;
+    Some(Duration::seconds(secs))
 }
 
 #[cfg(test)]
@@ -112,6 +109,7 @@ mod tests {
         );
         assert_eq!(parse_since("later", now), None);
         assert_eq!(parse_since("7é", now), None);
+        assert_eq!(parse_since("999999999999999999d", now), None);
     }
 
     #[test]
@@ -127,7 +125,16 @@ mod tests {
             parse_until("2027-01-01T00:00:00Z", now),
             OffsetDateTime::parse("2027-01-01T00:00:00Z", &Rfc3339).ok()
         );
-        for bad in ["0d", "-1d", "later", "", "7x", "7é"] {
+        for bad in [
+            "0d",
+            "-1d",
+            "later",
+            "",
+            "7x",
+            "7é",
+            "999999999999999999d",
+            "999999999999999999y",
+        ] {
             assert_eq!(parse_until(bad, now), None, "{bad}");
         }
     }

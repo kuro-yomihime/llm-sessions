@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use super::audit::{self, AuditHandle, AuditLog};
 use super::auth::{self, AuthMode, Principal};
 use super::cors;
-use super::poll::{FactsCache, Key, Snapshot, lock, policy_filter, status_now};
+use super::poll::{FactsCache, Key, Snapshot, lock, metadata_only, policy_filter, status_now};
 use super::stream;
 use crate::catalog::loader::{self, Resolved, body_hits, guarded_scan};
 use crate::catalog::query::{self, Filters};
@@ -554,16 +554,27 @@ async fn sessions(
             ));
         }
     }
+    let include_content = principal.has_scope(Scope::SESSIONS_READ);
     let rows: Vec<_> = snapshot
         .sessions
         .iter()
         // A subagent is a child of a session, never a row of its own; its
         // id still resolves on the detail routes, as with `show`.
         .filter(|s| !s.subagent)
-        .filter(|s| query::eligible(s, &filters))
+        .filter_map(|s| {
+            // Without `sessions:read`, strip conversation-derived titles BEFORE
+            // query matching so bare words cannot oracle-probe titles either.
+            let candidate = if include_content {
+                std::borrow::Cow::Borrowed(s)
+            } else {
+                std::borrow::Cow::Owned(metadata_only(s))
+            };
+            query::eligible(&candidate, &filters).then_some(candidate)
+        })
         .take(limit)
-        .map(|s| snapshot.row(s))
-        .collect();
+        .map(|s| serde_json::to_value(snapshot.row(&s)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(json!({
         "serverTime": now(),
         "tz": format_offset(offset),
@@ -694,7 +705,12 @@ async fn session(
         principal.is_server_privileged(),
     )
     .await?;
-    let mut row = snapshot.row(&session);
+    let display = if principal.has_scope(Scope::SESSIONS_READ) {
+        std::borrow::Cow::Borrowed(&session)
+    } else {
+        std::borrow::Cow::Owned(metadata_only(&session))
+    };
+    let mut row = snapshot.row(&display);
     if row.status.is_none() {
         let worker = app.clone();
         let summary = session.clone();
@@ -890,10 +906,11 @@ async fn stream(
 ) -> Response {
     let snapshot = app.snapshot.clone();
     let stopped = app.stopped.clone();
+    let include_content = principal.has_scope(Scope::SESSIONS_READ);
     let key_guard = principal
         .key_id()
         .map(|id| (app.keys.clone(), id.to_owned()));
-    ws.on_upgrade(move |socket| stream::push(socket, snapshot, stopped, key_guard))
+    ws.on_upgrade(move |socket| stream::push(socket, snapshot, stopped, include_content, key_guard))
 }
 
 /// Serialized transcripts remain valid only within one peer configuration.
@@ -1040,6 +1057,7 @@ mod tests {
                 block,
             )]),
             watched: watched.to_owned(),
+            watched_metadata: watched.to_owned(),
             peers: Vec::new(),
         }
     }
@@ -1742,7 +1760,7 @@ mod tests {
             )
             .unwrap();
 
-        let Harness { app, .. } = harness_custom(
+        let Harness { app, tx, .. } = harness_custom(
             AuthMode::Enforced { token: None },
             Arc::new(WatchedKeys::static_store(store)),
             Arc::new(AuditLog::to_file(audit_path.clone())),
@@ -1764,6 +1782,79 @@ mod tests {
                 )
             }
         };
+
+        // Metadata-only keys must not see or bare-word-search conversation-
+        // derived titles on list, detail, or stream; `sessions:read` restores them.
+        let (status, meta_list) =
+            get_with("/v1/sessions".into(), Some(meta.plaintext.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            meta_list["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["title"].is_null()),
+            "metadata-only list must strip titles: {meta_list}"
+        );
+        let (status, meta_search) = get_with(
+            "/v1/sessions?q=id:dead-2".into(),
+            Some(meta.plaintext.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            meta_search["sessions"].as_array().unwrap().len(),
+            1,
+            "id: filter still matches metadata-only search"
+        );
+        let (status, title_probe) =
+            get_with("/v1/sessions?q=title".into(), Some(meta.plaintext.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            title_probe["sessions"].as_array().unwrap().is_empty(),
+            "bare-word search must not match stripped titles for metadata-only keys"
+        );
+        let (status, meta_detail) =
+            get_with("/v1/sessions/dead-2".into(), Some(meta.plaintext.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(meta_detail["title"].is_null());
+
+        let (status, full_search) =
+            get_with("/v1/sessions?q=title".into(), Some(full.plaintext.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(full_search["sessions"].as_array().unwrap().len(), 2);
+        let (status, full_detail) =
+            get_with("/v1/sessions/dead-2".into(), Some(full.plaintext.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(full_detail["title"], "title dead-2");
+
+        // Stream frames strip titles for metadata-only keys too.
+        let mut titled_snap = snapshot(r#"[{"id":"live-1","title":"secret ai summary"}]"#);
+        titled_snap.watched_metadata = r#"[{"id":"live-1","title":null}]"#.to_owned();
+        tx.send(Arc::new(titled_snap)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+        let (mut meta_ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{address}/v1/stream?token={}",
+            meta.plaintext
+        ))
+        .await
+        .unwrap();
+        let meta_frame: serde_json::Value =
+            serde_json::from_str(meta_ws.next().await.unwrap().unwrap().to_text().unwrap())
+                .unwrap();
+        assert!(meta_frame["sessions"][0]["title"].is_null());
+        let (mut full_ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{address}/v1/stream?token={}",
+            full.plaintext
+        ))
+        .await
+        .unwrap();
+        let full_frame: serde_json::Value =
+            serde_json::from_str(full_ws.next().await.unwrap().unwrap().to_text().unwrap())
+                .unwrap();
+        assert_eq!(full_frame["sessions"][0]["title"], "secret ai summary");
 
         // `body:` queries require `sessions:read` even on `/v1/sessions`, and
         // federation endpoints stay restricted to the root server token.
@@ -1840,6 +1931,7 @@ mod tests {
             StatusCode::NOT_FOUND
         );
 
+        app.audit.flush().await;
         let raw_log = std::fs::read_to_string(&audit_path).unwrap();
         assert!(!raw_log.contains(&meta.plaintext));
         assert!(!raw_log.contains("body:secret"));

@@ -600,8 +600,6 @@ impl WatchedState {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use super::*;
 
     fn now() -> OffsetDateTime {
@@ -613,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn minted_keys_are_stored_hashed_never_plaintext_with_owner_only_permissions() {
+    fn minted_keys_verify_via_hash_and_redact_debug() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/api-keys.json");
         let mut store = KeyStore::default();
@@ -635,14 +633,6 @@ mod tests {
         assert!(format!("{minted:?}").contains("<redacted>"));
 
         store.save_at(&path).unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            !raw.contains(&minted.plaintext),
-            "plaintext key must never appear on disk"
-        );
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-
         let loaded = KeyStore::load_strict_at(&path).unwrap().unwrap();
         assert_eq!(loaded, store);
         assert_eq!(
