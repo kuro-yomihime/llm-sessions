@@ -1,9 +1,9 @@
-//! Who may connect: the bind/token rules checked before listening, and the
-//! per-request token check.
+//! Who may connect: the bind/token/key rules checked before listening, and
+//! per-request authentication and scope enforcement.
 //!
-//! Default closed. A loopback bind still needs `--token` unless `--no-auth`
-//! says otherwise, and `--no-auth` is refused outright off loopback: every
-//! transcript holds code, paths and often secrets.
+//! Default closed. A loopback bind still needs `--token` or an active scoped
+//! API key unless `--no-auth` says otherwise, and `--no-auth` is refused
+//! outright off loopback: every transcript holds code, paths and often secrets.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -13,20 +13,117 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use time::OffsetDateTime;
 
+use super::audit::AuditHandle;
 use super::router::{ApiError, App};
+use crate::storage::keys::{MatchedKey, Scope, Verification, constant_time_eq};
 
 /// Auth attempts are not rate-limited, so anything shorter is brute force
 /// at line speed. A floor, not a strength claim: the README's advice is
 /// high entropy, `openssl rand -hex 32`.
 const MIN_TOKEN_CHARS: usize = 16;
 
+/// Server authentication policy resolved at startup.
+///
+/// Manual `Debug` redacts the shared token.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AuthMode {
+    /// `--no-auth` on loopback: no bearer credentials required.
+    None,
+    /// Authenticated: optional root `--token` plus hot-reloaded scoped keys.
+    Enforced { token: Option<String> },
+}
+
+impl AuthMode {
+    pub fn is_enforced(&self) -> bool {
+        matches!(self, Self::Enforced { .. })
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Enforced { token } => token.as_deref(),
+        }
+    }
+}
+
+impl std::fmt::Debug for AuthMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("AuthMode::None"),
+            Self::Enforced { token } => f
+                .debug_struct("AuthMode::Enforced")
+                .field("token", &token.as_ref().map(|_| "<redacted>"))
+                .finish(),
+        }
+    }
+}
+
+/// Authenticated identity attached to a request by [`bearer`] / [`bearer_or_query`].
+#[derive(Clone, Debug)]
+pub(super) enum Principal {
+    NoAuth,
+    ServerToken,
+    Key(MatchedKey),
+}
+
+impl Principal {
+    /// Whether this principal holds `scope`.
+    pub fn has_scope(&self, scope: &str) -> bool {
+        match self {
+            Self::NoAuth | Self::ServerToken => true,
+            Self::Key(key) => key.has_scope(scope),
+        }
+    }
+
+    /// Whether this principal may call server-level routes (federation
+    /// protocol and `--allow-insert`). Scoped API keys are strictly read-only
+    /// external-client credentials and never hold server privilege.
+    pub fn is_server_privileged(&self) -> bool {
+        matches!(self, Self::NoAuth | Self::ServerToken)
+    }
+
+    /// Key identifier when authenticated with a scoped API key.
+    pub fn key_id(&self) -> Option<&str> {
+        match self {
+            Self::Key(key) => Some(key.id.as_str()),
+            Self::NoAuth | Self::ServerToken => None,
+        }
+    }
+
+    /// Effective scope list reported by `GET /v1/whoami`.
+    pub fn reported_scopes(&self) -> Vec<&str> {
+        match self {
+            Self::NoAuth | Self::ServerToken => Scope::KNOWN.to_vec(),
+            Self::Key(key) => key.scopes.iter().map(Scope::as_str).collect(),
+        }
+    }
+}
+
 /// The token to require, or `None` for an unauthenticated loopback server.
+///
+/// Retained for direct callers that do not check for configured scoped keys;
+/// `serve` calls [`admit_with_keys`].
 pub fn admit(
     bind: SocketAddr,
     token: Option<String>,
     no_auth: bool,
 ) -> Result<Option<String>, String> {
+    match admit_with_keys(bind, token, no_auth, false)? {
+        AuthMode::None => Ok(None),
+        AuthMode::Enforced { token } => Ok(token),
+    }
+}
+
+/// Resolve the startup authentication mode given `--bind`, `--token`,
+/// `--no-auth`, and whether at least one active scoped API key is configured.
+pub fn admit_with_keys(
+    bind: SocketAddr,
+    token: Option<String>,
+    no_auth: bool,
+    has_active_keys: bool,
+) -> Result<AuthMode, String> {
     let loopback = bind.ip().to_canonical().is_loopback();
     match (token, no_auth) {
         (Some(_), true) => Err("--token and --no-auth contradict each other".into()),
@@ -36,13 +133,14 @@ pub fn admit(
              auth attempts are not rate-limited, so generate one with \
              `openssl rand -hex 32`"
         )),
-        (Some(token), false) => Ok(Some(token)),
-        (None, true) if loopback => Ok(None),
+        (Some(token), false) => Ok(AuthMode::Enforced { token: Some(token) }),
+        (None, true) if loopback => Ok(AuthMode::None),
         (None, true) => Err(format!(
             "--no-auth is refused for {bind}: only a loopback address may serve without a token"
         )),
+        (None, false) if has_active_keys => Ok(AuthMode::Enforced { token: None }),
         (None, false) => Err(format!(
-            "serving {bind} needs --token (or LLMS_TOKEN){}",
+            "serving {bind} needs --token (or LLMS_TOKEN) or an active API key (`llm-sessions keys create`){}",
             if loopback {
                 "; --no-auth serves loopback without one"
             } else {
@@ -52,20 +150,18 @@ pub fn admit(
     }
 }
 
-/// Length is not secret; the bytes are compared without early exit.
-pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// `Authorization: Bearer <token>` only.
-pub(super) async fn bearer(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    if authorized(&app, &request, false) {
-        next.run(request).await
-    } else {
-        ApiError::unauthorized().into_response()
+/// `Authorization: Bearer <token-or-key>` only.
+pub(super) async fn bearer(
+    State(app): State<Arc<App>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    match authenticate(&app, &request, false) {
+        Ok(principal) => {
+            request.extensions_mut().insert(principal);
+            next.run(request).await
+        }
+        Err(error) => error.into_response(),
     }
 }
 
@@ -74,21 +170,109 @@ pub(super) async fn bearer(State(app): State<Arc<App>>, request: Request, next: 
 /// accepts one.
 pub(super) async fn bearer_or_query(
     State(app): State<Arc<App>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    if authorized(&app, &request, true) {
-        next.run(request).await
-    } else {
-        ApiError::unauthorized().into_response()
+    match authenticate(&app, &request, true) {
+        Ok(principal) => {
+            request.extensions_mut().insert(principal);
+            next.run(request).await
+        }
+        Err(error) => error.into_response(),
     }
 }
 
-fn authorized(app: &App, request: &Request, query: bool) -> bool {
-    let Some(expected) = app.token.as_deref() else {
-        return true;
+/// Require a specific scope on an already-authenticated request (`403` on miss).
+pub(super) async fn require_scope(scope: &'static str, request: Request, next: Next) -> Response {
+    let allowed = request
+        .extensions()
+        .get::<Principal>()
+        .is_some_and(|principal| principal.has_scope(scope));
+    if allowed {
+        next.run(request).await
+    } else {
+        if let Some(audit) = request.extensions().get::<AuditHandle>() {
+            audit.set_reason(format!("missing_scope:{scope}"));
+        }
+        ApiError::forbidden(format!("insufficient scope: requires {scope}")).into_response()
+    }
+}
+
+/// Require the root server token (or `--no-auth`): scoped API keys get `403`.
+pub(super) async fn require_server_privilege(request: Request, next: Next) -> Response {
+    let allowed = request
+        .extensions()
+        .get::<Principal>()
+        .is_some_and(Principal::is_server_privileged);
+    if allowed {
+        next.run(request).await
+    } else {
+        if let Some(audit) = request.extensions().get::<AuditHandle>() {
+            audit.set_reason("server_token_required");
+        }
+        ApiError::forbidden("scoped API keys cannot access this route").into_response()
+    }
+}
+
+fn authenticate(app: &App, request: &Request, allow_query: bool) -> Result<Principal, ApiError> {
+    let audit = request.extensions().get::<AuditHandle>();
+    let AuthMode::Enforced { token } = &app.auth else {
+        if let Some(audit) = audit {
+            audit.set_actor("none", None, None);
+        }
+        return Ok(Principal::NoAuth);
     };
-    let matches = |offered: &str| constant_time_eq(offered.as_bytes(), expected.as_bytes());
+
+    let offered = extract_bearer(request, allow_query);
+    let Some(offered) = offered else {
+        if let Some(audit) = audit {
+            audit.set_actor("anonymous", None, None);
+            audit.set_reason("missing_credentials");
+        }
+        return Err(ApiError::unauthorized());
+    };
+
+    if let Some(expected) = token.as_deref()
+        && constant_time_eq(offered.as_bytes(), expected.as_bytes())
+    {
+        if let Some(audit) = audit {
+            audit.set_actor("token", None, Some("server-token".into()));
+        }
+        return Ok(Principal::ServerToken);
+    }
+
+    match app.keys.verify(&offered, OffsetDateTime::now_utc()) {
+        Verification::Valid(matched) => {
+            if let Some(audit) = audit {
+                audit.set_actor("key", Some(matched.id.clone()), Some(matched.name.clone()));
+            }
+            Ok(Principal::Key(matched))
+        }
+        Verification::Revoked { id, name } => {
+            if let Some(audit) = audit {
+                audit.set_actor("key", Some(id), Some(name));
+                audit.set_reason("revoked");
+            }
+            Err(ApiError::unauthorized())
+        }
+        Verification::Expired { id, name } => {
+            if let Some(audit) = audit {
+                audit.set_actor("key", Some(id), Some(name));
+                audit.set_reason("expired");
+            }
+            Err(ApiError::unauthorized())
+        }
+        Verification::Unknown => {
+            if let Some(audit) = audit {
+                audit.set_actor("anonymous", None, None);
+                audit.set_reason("invalid_credentials");
+            }
+            Err(ApiError::unauthorized())
+        }
+    }
+}
+
+fn extract_bearer(request: &Request, allow_query: bool) -> Option<String> {
     let from_header = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -98,15 +282,19 @@ fn authorized(app: &App, request: &Request, query: bool) -> bool {
             // RFC 7235: the auth scheme is case-insensitive.
             scheme.eq_ignore_ascii_case("Bearer").then_some(rest)
         })
-        .map(str::trim);
-    if from_header.is_some_and(matches) {
-        return true;
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if from_header.is_some() {
+        return from_header;
     }
-    query
-        && Query::<TokenQuery>::try_from_uri(request.uri())
-            .ok()
-            .and_then(|Query(query)| query.token)
-            .is_some_and(|offered| matches(&offered))
+    if !allow_query {
+        return None;
+    }
+    Query::<TokenQuery>::try_from_uri(request.uri())
+        .ok()
+        .and_then(|Query(query)| query.token)
+        .filter(|value| !value.is_empty())
 }
 
 /// Guards `--no-auth`: answers only requests whose `Host` names the
@@ -115,14 +303,14 @@ fn authorized(app: &App, request: &Request, query: bool) -> bool {
 /// Loopback binds are still reachable from the browser: a page can point a
 /// name it controls at 127.0.0.1 (DNS rebinding) and read transcripts
 /// same-origin, and a WebSocket needs no CORS at all. Both require the
-/// attacker's hostname in `Host`, so only loopback names pass. With a token
-/// the check is skipped: a reverse proxy legitimately rewrites `Host`.
+/// attacker's hostname in `Host`, so only loopback names pass. With auth
+/// enforced the check is skipped: a reverse proxy legitimately rewrites `Host`.
 pub(super) async fn valid_host(
     State(app): State<Arc<App>>,
     request: Request,
     next: Next,
 ) -> Response {
-    if app.token.is_none() {
+    if !app.auth.is_enforced() {
         let host = request
             .headers()
             .get(header::HOST)
@@ -181,6 +369,20 @@ mod tests {
         assert!(admit(at("[::]:8787"), None, true).is_err());
         assert!(admit(at("127.0.0.1:8787"), Some("  ".into()), false).is_err());
         assert!(admit(at("127.0.0.1:8787"), token(), true).is_err());
+    }
+
+    #[test]
+    fn active_api_keys_allow_serving_without_a_shared_token() {
+        assert_eq!(
+            admit_with_keys(at("127.0.0.1:8787"), None, false, true),
+            Ok(AuthMode::Enforced { token: None })
+        );
+        assert_eq!(
+            admit_with_keys(at("0.0.0.0:8787"), None, false, true),
+            Ok(AuthMode::Enforced { token: None })
+        );
+        assert!(admit_with_keys(at("127.0.0.1:8787"), None, false, false).is_err());
+        assert!(admit_with_keys(at("0.0.0.0:8787"), None, true, true).is_err());
     }
 
     /// Auth attempts are unrate-limited, so a short token falls to brute
