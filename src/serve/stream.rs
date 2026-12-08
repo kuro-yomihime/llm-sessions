@@ -58,11 +58,11 @@ pub(super) async fn push(
             keys.verify_digest(id, digest, required_scopes, OffsetDateTime::now_utc())
         })
     };
+    let mut sent = rx.borrow_and_update().clone();
     if !still_active() {
         close(&mut socket).await;
         return;
     }
-    let mut sent = rx.borrow_and_update().clone();
     if !send(&mut socket, snapshot_frame(&sent, include_content)).await {
         return;
     }
@@ -75,11 +75,11 @@ pub(super) async fn push(
                 }
                 // Trailing debounce: changes inside the window coalesce.
                 tokio::time::sleep(DEBOUNCE).await;
+                let latest = rx.borrow_and_update().clone();
                 if !still_active() {
                     close(&mut socket).await;
                     return;
                 }
-                let latest = rx.borrow_and_update().clone();
                 if latest.watched_payload(include_content) != sent.watched_payload(include_content) {
                     if !send(&mut socket, snapshot_frame(&latest, include_content)).await {
                         return;
