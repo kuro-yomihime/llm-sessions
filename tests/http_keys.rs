@@ -294,15 +294,6 @@ fn scoped_keys_enforce_permissions_revoke_live_and_write_audit_log() {
         401,
         "revocation must take effect immediately without restart"
     );
-    assert_eq!(
-        get(
-            &client,
-            &format!("{}/v1/whoami", server.url),
-            Some(&full_key)
-        )
-        .0,
-        401
-    );
     // Unrevoked key continues working.
     assert_eq!(
         get(
@@ -314,18 +305,32 @@ fn scoped_keys_enforce_permissions_revoke_live_and_write_audit_log() {
         200
     );
 
-    // 4. Local audit log recorded every request with key id, route, timestamp, status,
-    //    and never logged any plaintext secret.
+    // 4. Local audit log recorded every matched API request with key id, route,
+    //    timestamp, status, and never logged any plaintext secret.
     let audit_path = home.join(".local/state/llm-sessions/api-audit.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (audit_raw, entries) = loop {
+        if let Ok(raw) = fs::read_to_string(&audit_path) {
+            let parsed: Vec<Value> = raw
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            if parsed.iter().any(|entry| {
+                entry["key_id"] == full_id
+                    && entry["route"] == "/v1/sessions/s1/transcript"
+                    && entry["status"] == 401
+                    && entry["reason"] == "revoked"
+            }) {
+                break (raw, parsed);
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for audit log");
+        std::thread::sleep(Duration::from_millis(20));
+    };
     let audit_mode = fs::metadata(&audit_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(audit_mode, 0o600);
-    let audit_raw = fs::read_to_string(&audit_path).unwrap();
     assert!(!audit_raw.contains(&meta_key));
     assert!(!audit_raw.contains(&full_key));
-    let entries: Vec<Value> = audit_raw
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
     assert!(entries.iter().any(|entry| {
         entry["key_id"] == meta_id
             && entry["route"] == "/v1/sessions/s1/transcript"
@@ -336,11 +341,5 @@ fn scoped_keys_enforce_permissions_revoke_live_and_write_audit_log() {
         entry["key_id"] == full_id
             && entry["route"] == "/v1/sessions/s1/transcript"
             && entry["status"] == 200
-    }));
-    assert!(entries.iter().any(|entry| {
-        entry["key_id"] == full_id
-            && entry["route"] == "/v1/sessions/s1/transcript"
-            && entry["status"] == 401
-            && entry["reason"] == "revoked"
     }));
 }

@@ -74,9 +74,13 @@ pub(super) struct Snapshot {
     pub sessions: Vec<SessionSummary>,
     /// Debounced status of each watched session.
     pub statuses: HashMap<Key, StatusBlock>,
-    /// The watched rows as a JSON array: the stream's payload, and what
-    /// decides whether a stream subscriber is woken at all.
+    /// The watched rows as a JSON array: the stream's payload for callers with
+    /// `sessions:read` (or server token), and what decides whether a stream
+    /// subscriber is woken at all.
     pub watched: String,
+    /// Same watched rows projected without `title` for `sessions:metadata`-only
+    /// callers so conversation-derived titles never cross the metadata boundary.
+    pub watched_metadata: String,
     /// Configured peer names in gateway mode, as of this tick; empty for a
     /// local-only server, which never publishes a peer's rows.
     pub peers: Vec<String>,
@@ -89,13 +93,32 @@ impl Snapshot {
             status: self.statuses.get(&key(session)).copied(),
         }
     }
+
+    pub fn watched_payload(&self, include_content: bool) -> &str {
+        if include_content {
+            &self.watched
+        } else {
+            &self.watched_metadata
+        }
+    }
+}
+
+/// Project a [`SessionSummary`] onto content-free metadata by stripping
+/// `title` (some adapters populate it from conversation summaries or first
+/// prompts). Used for both query matching and serialization when a caller
+/// lacks `sessions:read`.
+pub(super) fn metadata_only(session: &SessionSummary) -> SessionSummary {
+    let mut projected = session.clone();
+    projected.title = None;
+    projected
 }
 
 /// Replace the published snapshot. Stream subscribers are woken only when
 /// the watched rows changed; a listing reads the newest scan either way.
 pub(super) fn publish(tx: &watch::Sender<Arc<Snapshot>>, snapshot: Snapshot) {
     tx.send_if_modified(|current| {
-        let changed = current.watched != snapshot.watched;
+        let changed = current.watched != snapshot.watched
+            || current.watched_metadata != snapshot.watched_metadata;
         *current = Arc::new(snapshot);
         changed
     });
@@ -348,10 +371,15 @@ impl Poller {
             sessions: Vec::new(),
             statuses,
             watched: String::new(),
+            watched_metadata: String::new(),
             peers,
         };
-        let rows: Vec<Row> = watched.into_iter().map(|s| snapshot.row(s)).collect();
+        let rows: Vec<Row> = watched.iter().map(|s| snapshot.row(s)).collect();
         snapshot.watched = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_owned());
+        let projected: Vec<SessionSummary> = watched.iter().map(|s| metadata_only(s)).collect();
+        let meta_rows: Vec<Row> = projected.iter().map(|s| snapshot.row(s)).collect();
+        snapshot.watched_metadata =
+            serde_json::to_string(&meta_rows).unwrap_or_else(|_| "[]".to_owned());
         snapshot.sessions = sessions;
         snapshot
     }

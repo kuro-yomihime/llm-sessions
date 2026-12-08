@@ -409,8 +409,10 @@ const MAX_STATUS_WINDOW_HOURS: u64 = 100 * 365 * 24;
     indexes, edits hosts, or reaches a terminal. Clients send\n\
     `Authorization: Bearer KEY_OR_TOKEN`; /v1/stream also takes `?token=`.\n\
     Mint scoped keys with `llm-sessions keys create`; revocations take\n\
-    effect immediately without restarting serve. Every request is logged\n\
-    to the local audit log ($XDG_STATE_HOME/llm-sessions/api-audit.jsonl).\n\
+    effect immediately on HTTP (open streams close within 20 s) without\n\
+    restarting serve. Every matched authenticated API route is logged to\n\
+    the local audit log ($XDG_STATE_HOME/llm-sessions/api-audit.jsonl);\n\
+    public /v1/healthz, /, CORS preflights, and unmatched 404s are excluded.\n\
     There is no TLS: off loopback, put a TLS reverse proxy in front.\n\n\
     Browser pages on another origin need --cors-origin; preflights from a\n\
     listed origin are answered without credentials, every other request\n\
