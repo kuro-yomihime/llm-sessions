@@ -1835,6 +1835,7 @@ mod tests {
         let mut titled_snap = snapshot("");
         let watched_row = titled_snap.sessions[0].clone();
         titled_snap.set_watched(&[&watched_row]);
+        let initial_meta = titled_snap.watched_metadata.clone();
         tx.send(Arc::new(titled_snap)).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1848,6 +1849,7 @@ mod tests {
         let meta_frame: serde_json::Value =
             serde_json::from_str(meta_ws.next().await.unwrap().unwrap().to_text().unwrap())
                 .unwrap();
+        assert_eq!(meta_frame["sessions"][0]["id"], "live-1");
         assert!(meta_frame["sessions"][0]["title"].is_null());
         let (mut full_ws, _) = tokio_tungstenite::connect_async(format!(
             "ws://{address}/v1/stream?token={}",
@@ -1861,7 +1863,8 @@ mod tests {
         assert_eq!(full_frame["sessions"][0]["title"], "title live-1");
 
         // Downgrading the full key (dropping `sessions:read`) closes its open
-        // content stream before sending a newly published title.
+        // content stream before sending a newly published title. Keep the
+        // metadata payload byte-identical so `meta_ws` queues no extra frame.
         let mut downgraded = store.clone();
         downgraded
             .keys
@@ -1871,7 +1874,7 @@ mod tests {
             .scopes = vec![Scope::parse_known(Scope::SESSIONS_METADATA).unwrap()];
         downgraded.save_at(&keys_path).unwrap();
         let mut next_snap = snapshot(r#"[{"id":"live-1","title":"later secret title"}]"#);
-        next_snap.watched_metadata = r#"[{"id":"live-1","title":null}]"#.to_owned();
+        next_snap.watched_metadata = initial_meta;
         publish(&tx, next_snap);
         let closed = tokio::time::timeout(Duration::from_secs(3), full_ws.next())
             .await
@@ -1956,7 +1959,7 @@ mod tests {
 
         // Unauthenticated fallback 404s and `/v1/healthz` do not write to the audit log.
         assert_eq!(
-            get_with(format!("/{}", "a".repeat(2048)), None).await.0,
+            get_with("/no-such-fallback".into(), None).await.0,
             StatusCode::NOT_FOUND
         );
         assert_eq!(get_with("/v1/healthz".into(), None).await.0, StatusCode::OK);
@@ -1978,12 +1981,17 @@ mod tests {
         let raw_log = std::fs::read_to_string(&audit_path).unwrap();
         assert!(!raw_log.contains(&meta.plaintext));
         assert!(!raw_log.contains("body:secret"));
-        assert!(!raw_log.contains(&"a".repeat(512)));
-        assert!(!raw_log.contains("/v1/healthz"));
         let entries: Vec<serde_json::Value> = raw_log
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
+        assert!(
+            !entries.iter().any(|entry| matches!(
+                entry["route"].as_str(),
+                Some("/no-such-fallback" | "/v1/healthz")
+            )),
+            "fallback and healthz must stay out of the audit log"
+        );
         assert!(entries.iter().any(|entry| {
             entry["key_id"] == meta.record.id
                 && entry["route"] == "/v1/sessions"

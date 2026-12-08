@@ -65,10 +65,11 @@ pub(super) fn create(home: &Path, args: &CreateKeyArgs) -> Result<()> {
         })
         .transpose()?;
 
-    let _lock = lock_store(home)?;
+    let lock = lock_store(home)?;
     let mut store = editable(home)?;
     let minted = store.mint(&args.name, &args.scopes, expires_at, now)?;
     store.save(home)?;
+    drop(lock);
 
     if args.json {
         let payload = serde_json::json!({
@@ -106,10 +107,11 @@ pub(super) fn create(home: &Path, args: &CreateKeyArgs) -> Result<()> {
 }
 
 pub(super) fn revoke(home: &Path, id: &str) -> Result<()> {
-    let _lock = lock_store(home)?;
+    let lock = lock_store(home)?;
     let mut store = editable(home)?;
     let revoked = store.revoke(id)?;
     store.save(home)?;
+    drop(lock);
     eprintln!(
         "llm-sessions: revoked API key {} ({:?})",
         revoked.id, revoked.name
@@ -118,10 +120,11 @@ pub(super) fn revoke(home: &Path, id: &str) -> Result<()> {
 }
 
 pub(super) fn remove(home: &Path, id: &str) -> Result<()> {
-    let _lock = lock_store(home)?;
+    let lock = lock_store(home)?;
     let mut store = editable(home)?;
     let removed = store.remove(id)?;
     store.save(home)?;
+    drop(lock);
     eprintln!(
         "llm-sessions: removed API key {} ({:?})",
         removed.id, removed.name
