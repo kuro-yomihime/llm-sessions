@@ -161,6 +161,10 @@ impl std::fmt::Debug for MintedKey {
 pub struct MatchedKey {
     pub id: String,
     pub name: String,
+    /// SHA-256 digest of the credential authenticated at request/upgrade time
+    /// (never plaintext), so live stream re-checks detect key replacement
+    /// under the same `id`.
+    pub digest: [u8; 32],
     pub scopes: Vec<Scope>,
     pub expires_at: Option<OffsetDateTime>,
 }
@@ -350,15 +354,15 @@ impl KeyStore {
     /// which position matched.
     pub fn verify(&self, candidate: &str, now: OffsetDateTime) -> Verification {
         let digest: [u8; 32] = Sha256::digest(candidate.as_bytes()).into();
-        let mut matched: Option<&ApiKeyRecord> = None;
+        let mut matched: Option<(&ApiKeyRecord, [u8; 32])> = None;
         for record in &self.keys {
             if let Some(expected) = decode_hash(&record.hash)
                 && constant_time_eq(&digest, &expected)
             {
-                matched = Some(record);
+                matched = Some((record, expected));
             }
         }
-        let Some(record) = matched else {
+        let Some((record, matched_digest)) = matched else {
             return Verification::Unknown;
         };
         if !record.enabled {
@@ -376,6 +380,7 @@ impl KeyStore {
         Verification::Valid(MatchedKey {
             id: record.id.clone(),
             name: record.name.clone(),
+            digest: matched_digest,
             scopes: record.scopes.clone(),
             expires_at: record.expires_at,
         })
@@ -472,6 +477,26 @@ struct WatchedState {
     last_error: Option<String>,
 }
 
+/// Read and parse `path`, taking the [`FileStamp`] from the exact same open
+/// file descriptor so concurrent atomic saves can never pair stale contents
+/// with a newer file's inode.
+fn load_stamped(path: &Path) -> std::result::Result<Option<(KeyStore, FileStamp)>, String> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("api-keys.json: {error}")),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("api-keys.json: {error}"))?;
+    let stamp = FileStamp::from_metadata(&meta);
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|error| format!("api-keys.json: {error}"))?;
+    let store = KeyStore::parse(&text)?;
+    Ok(Some((store, stamp)))
+}
+
 /// Hot-reloading key store shared across `serve` request handlers.
 ///
 /// Atomic saves from `llm-sessions keys` replace the inode, so revocations and
@@ -482,20 +507,22 @@ pub struct WatchedKeys {
 }
 
 impl WatchedKeys {
-    /// Wrap an already-validated startup store backed by `path`.
-    pub fn watch(path: PathBuf, initial: KeyStore) -> Self {
-        let last_stamp = std::fs::metadata(&path)
-            .ok()
-            .map(|meta| FileStamp::from_metadata(&meta));
-        Self {
+    /// Load and validate `path` once, pairing the parsed store with the open
+    /// file's stamp so startup cannot race a concurrent save.
+    pub fn load_and_watch(path: PathBuf) -> std::result::Result<Self, String> {
+        let (store, last_stamp) = match load_stamped(&path)? {
+            Some((store, stamp)) => (store, Some(stamp)),
+            None => (KeyStore::default(), None),
+        };
+        Ok(Self {
             state: Mutex::new(WatchedState {
                 path: Some(path),
-                store: initial,
+                store,
                 last_stamp,
                 last_checked: Some(Instant::now()),
                 last_error: None,
             }),
-        }
+        })
     }
 
     /// In-memory store that never touches disk (for unit tests).
@@ -525,16 +552,26 @@ impl WatchedKeys {
         state.store.has_active(now)
     }
 
-    /// Reload if needed and report whether the key with `id` is still enabled,
-    /// unexpired, and holds `scope` (for closing long-lived WebSocket streams
-    /// on revocation or scope narrowing).
-    pub fn key_still_allows(&self, id: &str, scope: &str, now: OffsetDateTime) -> bool {
+    /// Reload if needed and verify that the credential authenticated at
+    /// WebSocket upgrade (matched by both `id` and `digest`) is still enabled,
+    /// unexpired, and holds every scope in `required_scopes`.
+    pub fn verify_digest(
+        &self,
+        id: &str,
+        digest: &[u8; 32],
+        required_scopes: &[&str],
+        now: OffsetDateTime,
+    ) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.refresh();
         state.store.keys.iter().any(|key| {
             key.id == id
+                && decode_hash(&key.hash)
+                    .is_some_and(|expected| constant_time_eq(digest, &expected))
                 && key.is_active(now)
-                && key.scopes.iter().any(|granted| granted.as_str() == scope)
+                && required_scopes
+                    .iter()
+                    .all(|&req| key.scopes.iter().any(|granted| granted.as_str() == req))
         })
     }
 }
@@ -574,21 +611,23 @@ impl WatchedState {
         if self.last_stamp == Some(stamp) && !stale {
             return;
         }
-        self.last_stamp = Some(stamp);
         self.last_checked = Some(Instant::now());
-        match KeyStore::load_strict_at(path) {
-            Ok(Some(store)) => {
+        match load_stamped(path) {
+            Ok(Some((store, loaded_stamp))) => {
                 self.store = store;
+                self.last_stamp = Some(loaded_stamp);
                 self.last_error = None;
             }
             Ok(None) => {
                 self.store = KeyStore::default();
+                self.last_stamp = None;
                 self.last_error = None;
             }
             Err(message) => {
                 // Fail closed on corruption so a revoked key cannot survive a
                 // malformed edit.
                 self.store = KeyStore::default();
+                self.last_stamp = Some(stamp);
                 if self.last_error.as_deref() != Some(message.as_str()) {
                     eprintln!("llm-sessions: {message}; refusing API key auth until fixed");
                     self.last_error = Some(message);
@@ -640,6 +679,7 @@ mod tests {
             Verification::Valid(MatchedKey {
                 id: minted.record.id.clone(),
                 name: "grok-digest".into(),
+                digest: decode_hash(&minted.record.hash).unwrap(),
                 scopes: vec![scope("sessions:metadata"), scope("sessions:read")],
                 expires_at: None,
             })
@@ -718,7 +758,7 @@ mod tests {
             .unwrap();
         store.save_at(&path).unwrap();
 
-        let watched = WatchedKeys::watch(path.clone(), store.clone());
+        let watched = WatchedKeys::load_and_watch(path.clone()).unwrap();
         assert!(matches!(
             watched.verify(&minted.plaintext, now()),
             Verification::Valid(_)

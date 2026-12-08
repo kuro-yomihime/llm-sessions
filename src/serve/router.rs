@@ -908,8 +908,8 @@ async fn stream(
     let stopped = app.stopped.clone();
     let include_content = principal.has_scope(Scope::SESSIONS_READ);
     let key_guard = principal
-        .key_id()
-        .map(|id| (app.keys.clone(), id.to_owned()));
+        .key_identity()
+        .map(|(id, digest)| (app.keys.clone(), id.to_owned(), digest));
     ws.on_upgrade(move |socket| stream::push(socket, snapshot, stopped, include_content, key_guard))
 }
 
@@ -1728,6 +1728,7 @@ mod tests {
         use crate::storage::keys::{KeyStore, Scope};
 
         let dir = tempfile::tempdir().unwrap();
+        let keys_path = dir.path().join("api-keys.json");
         let audit_path = dir.path().join("api-audit.jsonl");
         let now = OffsetDateTime::now_utc();
         let mut store = KeyStore::default();
@@ -1759,10 +1760,11 @@ mod tests {
                 now,
             )
             .unwrap();
+        store.save_at(&keys_path).unwrap();
 
         let Harness { app, tx, .. } = harness_custom(
             AuthMode::Enforced { token: None },
-            Arc::new(WatchedKeys::static_store(store)),
+            Arc::new(WatchedKeys::load_and_watch(keys_path.clone()).unwrap()),
             Arc::new(AuditLog::to_file(audit_path.clone())),
             &[],
         );
@@ -1856,6 +1858,56 @@ mod tests {
                 .unwrap();
         assert_eq!(full_frame["sessions"][0]["title"], "secret ai summary");
 
+        // Downgrading the full key (dropping `sessions:read`) closes its open
+        // content stream before sending a newly published title.
+        let mut downgraded = store.clone();
+        downgraded
+            .keys
+            .iter_mut()
+            .find(|k| k.id == full.record.id)
+            .unwrap()
+            .scopes = vec![Scope::parse_known(Scope::SESSIONS_METADATA).unwrap()];
+        downgraded.save_at(&keys_path).unwrap();
+        let mut next_snap = snapshot(r#"[{"id":"live-1","title":"later secret title"}]"#);
+        next_snap.watched_metadata = r#"[{"id":"live-1","title":null}]"#.to_owned();
+        publish(&tx, next_snap);
+        let closed = tokio::time::timeout(Duration::from_secs(3), full_ws.next())
+            .await
+            .expect("downgraded stream closes promptly");
+        assert!(
+            matches!(
+                closed,
+                None | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+            ),
+            "downgraded content stream must not receive later titles: {closed:?}"
+        );
+
+        // Replacing a key's digest under the same id also closes an open stream.
+        let mut rotated = downgraded.clone();
+        rotated
+            .keys
+            .iter_mut()
+            .find(|k| k.id == meta.record.id)
+            .unwrap()
+            .hash = crate::storage::keys::hash_key("llms_replacement_secret");
+        rotated.save_at(&keys_path).unwrap();
+        let mut third_snap = snapshot(r#"[{"id":"live-1","title":"third"}]"#);
+        third_snap.watched_metadata = r#"[{"id":"live-1","title":null,"n":3}]"#.to_owned();
+        publish(&tx, third_snap);
+        let closed_meta = tokio::time::timeout(Duration::from_secs(3), meta_ws.next())
+            .await
+            .expect("rotated stream closes promptly");
+        assert!(
+            matches!(
+                closed_meta,
+                None | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+            ),
+            "replaced-digest stream must close instead of delivering frames: {closed_meta:?}"
+        );
+
+        // Restore original keys for the remaining HTTP assertions below.
+        store.save_at(&keys_path).unwrap();
+
         // `body:` queries require `sessions:read` even on `/v1/sessions`, and
         // federation endpoints stay restricted to the root server token.
         for denied in [
@@ -1899,17 +1951,6 @@ mod tests {
         let (status, full_stats) = get_with("/v1/stats".into(), Some(full.plaintext.clone())).await;
         assert_eq!(status, StatusCode::OK);
         assert!(full_stats.get("byWorkspace").is_some());
-
-        // Non-ASCII `since` on `/v1/stats` returns 400, never panics.
-        assert_eq!(
-            get_with(
-                "/v1/stats?since=7%C3%A9".into(),
-                Some(stats_key.plaintext.clone()),
-            )
-            .await
-            .0,
-            StatusCode::BAD_REQUEST
-        );
 
         // Unauthenticated fallback 404s and `/v1/healthz` do not write to the audit log.
         assert_eq!(

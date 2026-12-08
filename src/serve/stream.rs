@@ -46,11 +46,16 @@ pub(super) async fn push(
     mut rx: watch::Receiver<Arc<Snapshot>>,
     mut stopped: watch::Receiver<bool>,
     include_content: bool,
-    key_guard: Option<(Arc<WatchedKeys>, String)>,
+    key_guard: Option<(Arc<WatchedKeys>, String, [u8; 32])>,
 ) {
+    let required_scopes: &[&str] = if include_content {
+        &[Scope::SESSIONS_METADATA, Scope::SESSIONS_READ]
+    } else {
+        &[Scope::SESSIONS_METADATA]
+    };
     let still_active = || {
-        key_guard.as_ref().is_none_or(|(keys, id)| {
-            keys.key_still_allows(id, Scope::SESSIONS_METADATA, OffsetDateTime::now_utc())
+        key_guard.as_ref().is_none_or(|(keys, id, digest)| {
+            keys.verify_digest(id, digest, required_scopes, OffsetDateTime::now_utc())
         })
     };
     if !still_active() {

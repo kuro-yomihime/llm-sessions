@@ -127,10 +127,8 @@ pub fn default_audit_log(home: &Path) -> PathBuf {
 /// Serve until SIGINT or SIGTERM.
 pub fn run(home: &Path, mut config: Config) -> Result<()> {
     let keys_path = KeyStore::default_path(home);
-    let initial_keys = KeyStore::load_strict_at(&keys_path)
-        .map_err(Error::Serve)?
-        .unwrap_or_default();
-    let has_active_keys = initial_keys.has_active(OffsetDateTime::now_utc());
+    let keys = Arc::new(WatchedKeys::load_and_watch(keys_path).map_err(Error::Serve)?);
+    let has_active_keys = keys.has_active(OffsetDateTime::now_utc());
     let auth = admit_with_keys(
         config.bind,
         config.token.take(),
@@ -150,7 +148,6 @@ pub fn run(home: &Path, mut config: Config) -> Result<()> {
                 .into(),
         ));
     }
-    let keys = Arc::new(WatchedKeys::watch(keys_path, initial_keys));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -272,7 +269,7 @@ async fn serve(
         #[cfg(feature = "dashboard")]
         dashboard: config.dashboard,
     });
-    axum::serve(listener, router::router(app))
+    let result = axum::serve(listener, router::router(app.clone()))
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             eprintln!("llm-sessions: shutting down");
@@ -281,7 +278,9 @@ async fn serve(
             let _ = stop.send(true);
         })
         .await
-        .map_err(|e| Error::Serve(e.to_string()))
+        .map_err(|e| Error::Serve(e.to_string()));
+    app.audit.drain(Duration::from_secs(2)).await;
+    result
 }
 
 /// Rescan every `every`, or sooner when `rescan` asks, publishing each
