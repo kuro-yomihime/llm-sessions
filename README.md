@@ -79,6 +79,7 @@ llm-sessions top                 # one row per running agent
 llm-sessions usage --by workspace --since 7d   # also: model, agent, day
 llm-sessions archive <id>        # --undo restores
 llm-sessions serve --token <t>   # HTTP/WebSocket API; --allow-insert also takes messages
+llm-sessions keys                # scoped API keys: create|revoke|remove (api-keys.json)
 llm-sessions hosts               # remote hosts, pinned origins, transports (--json)
 llm-sessions sources             # this machine's stores and scan costs (--json)
 llm-sessions doctor              # diagnostics (--json)
@@ -277,21 +278,29 @@ edited by hand:
 ## Serve
 
 ```sh
+# Shared root token:
 LLMS_TOKEN=$(openssl rand -hex 32) llm-sessions serve --bind 0.0.0.0:8787
 curl -H "Authorization: Bearer $LLMS_TOKEN" 'http://host:8787/v1/sessions?q=live:yes'
+
+# Or scoped read-only API keys (plaintext printed once; only SHA-256 hash stored):
+llm-sessions keys create grok-digest --scope sessions:metadata,sessions:read,stats:read --expires 30d
+llm-sessions serve
+llm-sessions keys revoke <id>    # takes effect immediately without restarting serve
 ```
 
-| Route (`GET` unless noted) | Returns |
-|---|---|
-| `/v1/healthz` | version and host, no token; `insert` says whether messages are accepted |
-| `/v1/hosts` | the labels `host:` can name: `local` (with its hostname, `local: true`), then peers (`local: false`, even one named `local`) |
-| `/v1/sessions?q=<query>&limit=N&tz=+02:00` | `list --json` rows plus `status`, running first then newest; `warnings` for filters that cannot match as written; `tz` is the UTC offset calendar words use (default UTC; send `+` as `%2B`) |
-| `/v1/sessions/<id>` | one row |
-| `/v1/sessions/<id>/transcript` | `show <id> --json` |
-| `/v1/stream` | WebSocket snapshots on change, ping every 20 s |
-| `/v1/federation/*` | peer discovery for other `llm-sessions` instances |
-| `POST /v1/sessions/<id>/messages` | `--allow-insert` only: `{"message": "…"}` sends one message as `i` does; `202` with a delivery record |
-| `/v1/deliveries`, `/v1/deliveries/<id>` | `--allow-insert` only: every sent message, newest first, with `state` `pending`, `delivered` or `failed` |
+| Route (`GET` unless noted) | Scope | Returns |
+|---|---|---|
+| `/v1/healthz` | none | version and host; `insert` says whether messages are accepted |
+| `/v1/whoami` | any auth | authenticated caller `auth`, `id`, `name`, `scopes`, and `expiresAt` |
+| `/v1/hosts` | `sessions:metadata` | the labels `host:` can name: `local` (with its hostname, `local: true`), then peers (`local: false`, even one named `local`) |
+| `/v1/sessions?q=<query>&limit=N&tz=+02:00` | `sessions:metadata` (`body:` also needs `sessions:read`) | `list --json` rows plus `status`, running first then newest (`title` is `null` and excluded from bare-word search unless `sessions:read` is also held); `warnings` for filters that cannot match as written; `tz` is the UTC offset calendar words use (default UTC; send `+` as `%2B`) |
+| `/v1/sessions/<id>` | `sessions:metadata` | one row (`title` is `null` without `sessions:read`) |
+| `/v1/sessions/<id>/transcript` | `sessions:read` | `show <id> --json` plus `redacted` (`false`; reserved for a future redaction pass) |
+| `/v1/stats?since=&tz=` | `stats:read` | aggregate session counts, liveness, and usage (`totals`, `byAgent`, `byDay`; `byWorkspace` is included when the key also holds `sessions:metadata`) |
+| `/v1/stream` | `sessions:metadata` | WebSocket snapshots on change, ping every 20 s |
+| `/v1/federation/*` | server `--token` | peer discovery for other `llm-sessions` instances |
+| `POST /v1/sessions/<id>/messages` | server `--token` | `--allow-insert` only: `{"message": "…"}` sends one message as `i` does; `202` with a delivery record |
+| `/v1/deliveries`, `/v1/deliveries/<id>` | server `--token` | `--allow-insert` only: every sent message, newest first, with `state` `pending`, `delivered` or `failed` |
 
 - Read-only by default: no writes, no resume.
 - `--allow-insert` adds the one write above; it needs `--token` and is
@@ -314,8 +323,19 @@ curl -H "Authorization: Bearer $LLMS_TOKEN" 'http://host:8787/v1/sessions?q=live
   begun after the agent exited, so the transcript read next contains the
   agent's answer; until then it stays `pending`. A second message to a
   session whose delivery is still pending gets `409`.
-- Token required (≥16 chars). `--no-auth` works on loopback only.
-- No TLS: put a reverse proxy in front when off loopback.
+- Token (≥16 chars) or an active scoped API key required. `--no-auth` works on loopback only.
+- Scoped keys (`llm-sessions keys`) are read-only by construction: they are
+  checked per-request (`401` missing/invalid/revoked/expired, `403` wrong scope)
+  and never reach `--allow-insert` or `/v1/federation/*`. HTTP revocation takes
+  effect immediately; open `/v1/stream` connections re-verify the authenticated
+  key digest and required scopes on each snapshot push and periodic 20 s ping.
+- Every matched authenticated API route (including `401` denials on those
+  routes) is appended as JSONL to `$XDG_STATE_HOME/llm-sessions/api-audit.jsonl`
+  (public `/v1/healthz`, `/`, CORS preflights, and unmatched 404s are excluded;
+  paths are truncated to 256 bytes, logs rotate at 10 MiB, and writes are
+  best-effort under overload with dropped counts logged to stderr; override with
+  `--audit-log <path>`; skipped under `--read-only`).
+- No TLS: put a reverse proxy in front when off loopback (binding a non-loopback address prints a startup warning).
 - `--cors-origin <url>` allows a browser page on another origin.
 - `--source` / `-q` restrict what is published.
 - `--federate` also publishes sessions from configured remote hosts.
@@ -339,6 +359,8 @@ liveness and the transcript tail.
 | `$XDG_STATE_HOME/llm-sessions/overlay.db` | archive state for agents without it |
 | `$XDG_CACHE_HOME/llm-sessions/index.db` | search index; safe to delete (~690 MB per 5 GB of text) |
 | `$XDG_STATE_HOME/llm-sessions/origin-id` | machine UUID; keep it |
+| `$XDG_CONFIG_HOME/llm-sessions/api-keys.json` | hashed scoped API keys (`0600`) |
+| `$XDG_STATE_HOME/llm-sessions/api-audit.jsonl` | local HTTP API audit log (`0600`) |
 
 ## Development
 
