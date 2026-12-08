@@ -1,17 +1,20 @@
-//! `llm-sessions serve`: this machine's sessions over a token-authenticated
-//! HTTP and WebSocket API — read-only unless `--allow-insert`.
+//! `llm-sessions serve`: this machine's sessions over a token- or
+//! scoped-key-authenticated HTTP and WebSocket API — read-only unless
+//! `--allow-insert`.
 //!
 //! ```text
 //! GET /v1/healthz                       no auth: {"ok", "version", "host", "insert"}
-//! GET /v1/hosts                         {"hosts": [{"label", "local", "hostname"?}]}
-//! GET /v1/sessions?q=&limit=N&tz=±HH:MM {"serverTime", "tz", "warnings", "sessions": [Row]}
-//! GET /v1/sessions/{id}                 Row
-//! GET /v1/sessions/{id}/transcript      Transcript, the bytes of `show <id> --json`
-//! GET /v1/federation/capabilities       {"version", "origin_id"}: the handshake
-//! GET /v1/federation/list?path=&hops=   FederationScan, guarded like the SSH route
-//! GET /v1/stream                        WebSocket: watched rows as snapshot frames
+//! GET /v1/whoami                        any auth: caller name, id, scopes, expiry
+//! GET /v1/hosts                         sessions:metadata: {"hosts": [{"label", "local", "hostname"?}]}
+//! GET /v1/sessions?q=&limit=N&tz=±HH:MM sessions:metadata (body: needs sessions:read)
+//! GET /v1/sessions/{id}                 sessions:metadata: Row
+//! GET /v1/sessions/{id}/transcript      sessions:read: Transcript + {"redacted": false}
+//! GET /v1/stats?since=&tz=±HH:MM        stats:read: aggregate counts and usage
+//! GET /v1/federation/capabilities       server token: {"version", "origin_id"}
+//! GET /v1/federation/list?path=&hops=   server token: FederationScan
+//! GET /v1/stream                        sessions:metadata: WebSocket watched snapshots
 //!
-//! --allow-insert only:
+//! --allow-insert only (server token):
 //! POST /v1/sessions/{id}/messages       {"message"} in, 202 {"delivery": Delivery} out
 //! GET /v1/deliveries                    {"deliveries": [Delivery]}, newest first
 //! GET /v1/deliveries/{id}               {"delivery": Delivery}
@@ -51,6 +54,7 @@
 //! Liveness reads `/proc`, so this is Linux-only like the rest of the
 //! binary; `main` captures the local offset before this starts threads.
 
+mod audit;
 mod auth;
 mod cors;
 #[cfg(feature = "dashboard")]
@@ -62,13 +66,14 @@ mod stream;
 
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use time::OffsetDateTime;
 use tokio::sync::watch;
 
-pub use self::auth::admit;
+pub use self::auth::{AuthMode, admit, admit_with_keys};
 pub use self::cors::parse_origin;
 use crate::catalog::loader::Loader;
 use crate::catalog::query::Query;
@@ -76,6 +81,7 @@ use crate::error::{Error, Result};
 use crate::model::SourceId;
 use crate::runtime::live::Fleet;
 use crate::source;
+use crate::storage::keys::{KeyStore, WatchedKeys};
 
 /// Everything `llm-sessions serve` is told on its command line. No `Debug`:
 /// it holds the token.
@@ -103,39 +109,65 @@ pub struct Config {
     /// Browser origins, from [`parse_origin`], allowed to call the API
     /// cross-origin. Empty for none; refused together with `no_auth`.
     pub cors_origins: Vec<String>,
-    /// `--allow-insert`: mount the message routes. Needs a token.
+    /// `--allow-insert`: mount the message routes. Needs `--token`.
     pub insert: bool,
+    /// Where to append JSONL audit entries (`None` disables file audit logging,
+    /// e.g. under `--read-only`).
+    pub audit_log: Option<PathBuf>,
     /// `--dashboard`: serve the web page at `/`.
     #[cfg(feature = "dashboard")]
     pub dashboard: bool,
 }
 
+/// Default audit log location (`$XDG_STATE_HOME/llm-sessions/api-audit.jsonl`).
+pub fn default_audit_log(home: &Path) -> PathBuf {
+    audit::AuditLog::default_path(home)
+}
+
 /// Serve until SIGINT or SIGTERM.
 pub fn run(home: &Path, mut config: Config) -> Result<()> {
-    let token = admit(config.bind, config.token.take(), config.no_auth).map_err(Error::Serve)?;
-    if token.is_none() && !config.cors_origins.is_empty() {
+    let keys_path = KeyStore::default_path(home);
+    let initial_keys = KeyStore::load_strict_at(&keys_path)
+        .map_err(Error::Serve)?
+        .unwrap_or_default();
+    let has_active_keys = initial_keys.has_active(OffsetDateTime::now_utc());
+    let auth = admit_with_keys(
+        config.bind,
+        config.token.take(),
+        config.no_auth,
+        has_active_keys,
+    )
+    .map_err(Error::Serve)?;
+    if !auth.is_enforced() && !config.cors_origins.is_empty() {
         return Err(Error::Serve(
-            "--cors-origin needs --token: an allowed page would read every transcript without one"
+            "--cors-origin needs --token or an active API key: an allowed page would read every transcript without auth"
                 .into(),
         ));
     }
-    if token.is_none() && config.insert {
+    if auth.token().is_none() && config.insert {
         return Err(Error::Serve(
             "--allow-insert needs --token: anything that can reach the port would be able to message every agent"
                 .into(),
         ));
     }
+    let keys = Arc::new(WatchedKeys::watch(keys_path, initial_keys));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| Error::Serve(format!("starting the runtime: {e}")))?;
-    let served = runtime.block_on(serve(home, config, token));
+    let served = runtime.block_on(serve(home, config, auth, keys, has_active_keys));
     // A scan still running on a blocking thread must not hold the exit.
     runtime.shutdown_timeout(Duration::from_secs(1));
     served
 }
 
-async fn serve(home: &Path, config: Config, token: Option<String>) -> Result<()> {
+async fn serve(
+    home: &Path,
+    config: Config,
+    auth: AuthMode,
+    keys: Arc<WatchedKeys>,
+    has_active_keys: bool,
+) -> Result<()> {
     // Bind before the first scan: a taken port should fail in milliseconds,
     // not after a quarter-second probe and a full listing.
     let listener = tokio::net::TcpListener::bind(config.bind)
@@ -194,10 +226,20 @@ async fn serve(home: &Path, config: Config, token: Option<String>) -> Result<()>
         deliveries
     });
 
+    if !address.ip().to_canonical().is_loopback() {
+        eprintln!(
+            "llm-sessions: warning: binding non-loopback address {address} without TLS; put a TLS reverse proxy in front"
+        );
+    }
     let host = config.host_name.clone().unwrap_or_else(system_hostname);
+    let auth_label = match (&auth, has_active_keys) {
+        (AuthMode::None, _) => "OFF",
+        (AuthMode::Enforced { token: Some(_) }, true) => "by token and api keys",
+        (AuthMode::Enforced { token: Some(_) }, false) => "by token",
+        (AuthMode::Enforced { token: None }, _) => "by api keys",
+    };
     eprintln!(
-        "llm-sessions: serving {listed} session(s) on http://{address} as {host:?}, auth {}, {}{}",
-        if token.is_some() { "by token" } else { "OFF" },
+        "llm-sessions: serving {listed} session(s) on http://{address} as {host:?}, auth {auth_label}, {}{}",
         if config.federate {
             "federation gateway"
         } else {
@@ -209,8 +251,14 @@ async fn serve(home: &Path, config: Config, token: Option<String>) -> Result<()>
             ""
         },
     );
+    let audit = Arc::new(match config.audit_log {
+        Some(path) => audit::AuditLog::to_file(path),
+        None => audit::AuditLog::disabled(),
+    });
     let app = Arc::new(router::App {
-        token,
+        auth,
+        keys,
+        audit,
         host,
         home: home.to_path_buf(),
         adapters: sources,

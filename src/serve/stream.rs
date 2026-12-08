@@ -18,6 +18,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::sync::watch;
 
 use super::poll::Snapshot;
+use crate::storage::keys::WatchedKeys;
 
 const DEBOUNCE: Duration = Duration::from_millis(500);
 const PING_EVERY: Duration = Duration::from_secs(20);
@@ -41,7 +42,13 @@ pub(super) async fn push(
     mut socket: WebSocket,
     mut rx: watch::Receiver<Arc<Snapshot>>,
     mut stopped: watch::Receiver<bool>,
+    key_guard: Option<(Arc<WatchedKeys>, String)>,
 ) {
+    let still_active = || {
+        key_guard
+            .as_ref()
+            .is_none_or(|(keys, id)| keys.is_key_active(id, OffsetDateTime::now_utc()))
+    };
     let mut sent = rx.borrow_and_update().clone();
     if send(&mut socket, snapshot_frame(&sent)).await.is_err() {
         return;
@@ -55,6 +62,10 @@ pub(super) async fn push(
                 }
                 // Trailing debounce: changes inside the window coalesce.
                 tokio::time::sleep(DEBOUNCE).await;
+                if !still_active() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
                 let latest = rx.borrow_and_update().clone();
                 if latest.watched != sent.watched {
                     if send(&mut socket, snapshot_frame(&latest)).await.is_err() {
@@ -64,6 +75,10 @@ pub(super) async fn push(
                 }
             }
             _ = ping.tick() => {
+                if !still_active() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
                 let frame = format!(r#"{{"type":"ping","serverTime":"{}"}}"#, server_time());
                 if send(&mut socket, frame).await.is_err() {
                     return;

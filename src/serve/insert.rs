@@ -504,7 +504,13 @@ mod tests {
         let (_, stopped) = watch::channel(false);
         let deliveries = allow.then(|| Arc::new(Deliveries::default()));
         let app = Arc::new(App {
-            token: Some(TOKEN.into()),
+            auth: super::super::auth::AuthMode::Enforced {
+                token: Some(TOKEN.into()),
+            },
+            keys: Arc::new(crate::storage::keys::WatchedKeys::static_store(
+                crate::storage::keys::KeyStore::default(),
+            )),
+            audit: Arc::new(super::super::audit::AuditLog::disabled()),
             host: "golden".into(),
             home: PathBuf::from("/nonexistent-home"),
             adapters: vec![Box::new(store)],
