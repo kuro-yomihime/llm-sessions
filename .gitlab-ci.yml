@@ -65,7 +65,7 @@ stages:
 .ensure_toolchain: &ensure_toolchain
   - |
     CHANNEL=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
-    if rustup toolchain list | grep -q "^${CHANNEL}-"; then
+    if ls -d "${RUSTUP_HOME:-/usr/local/rustup}/toolchains/${CHANNEL}-"* >/dev/null 2>&1; then
       export RUSTUP_TOOLCHAIN="$CHANNEL"
     else
       rustup toolchain install
@@ -122,13 +122,8 @@ stages:
       fi
       export PATH="$CI_PROJECT_DIR/.ci-bin:$PATH"
       export RUSTC_WRAPPER="$CI_PROJECT_DIR/.ci-bin/sccache"
+      trap 'sccache --show-stats || true; sccache --stop-server || true' EXIT
       sccache --zero-stats || true
-  after_script:
-    - |
-      if [ -x "$CI_PROJECT_DIR/.ci-bin/sccache" ]; then
-        "$CI_PROJECT_DIR/.ci-bin/sccache" --show-stats || true
-        "$CI_PROJECT_DIR/.ci-bin/sccache" --stop-server || true
-      fi
 
 # Formatting needs no Cargo registry cache and no clippy download.
 fmt:
