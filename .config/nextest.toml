@@ -1,0 +1,11 @@
+# cargo-nextest configuration (https://nexte.st/docs/configuration/)
+# Keeps slow or leaky tests visible locally and caps hung tests in CI.
+
+[profile.default]
+slow-timeout = { period = "15s", terminate-after = 4 }
+leak-timeout = "500ms"
+
+[profile.ci]
+# Report all failures in one CI run instead of stopping at the first.
+fail-fast = false
+slow-timeout = { period = "20s", terminate-after = 3 }

@@ -398,7 +398,8 @@ mod tests {
         let connection = Connection::open(&db).expect("fixture database");
         connection
             .execute_batch(
-                "CREATE TABLE sessions(
+                "PRAGMA synchronous = OFF; PRAGMA journal_mode = OFF;
+                 CREATE TABLE sessions(
                     id TEXT PRIMARY KEY, cwd TEXT, repository TEXT, host_type TEXT,
                     branch TEXT, summary TEXT, created_at TEXT, updated_at TEXT
                  );

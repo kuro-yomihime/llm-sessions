@@ -983,18 +983,24 @@ fi
         std::fs::create_dir(&tools).unwrap();
         let program = tools.join("omp");
         std::fs::copy("/bin/bash", &program).unwrap();
-        // `; :` keeps bash from exec'ing `sleep` in its place.
+        // Keep the session open on stdout. Only the parent owns the stdin
+        // writer, so even abrupt parent exit releases bash's builtin read.
         let spawn = |extra: &str| {
-            Command::new(&program)
-                .args(["-c", "sleep 60; :", "omp", extra])
-                .stdin(std::fs::File::open(&session).unwrap())
-                .spawn()
-                .unwrap()
+            crate::source::remote::Kill(
+                Command::new(&program)
+                    .args(["-c", "read -r _", "omp", extra])
+                    .stdin(Stdio::piped())
+                    .stdout(std::fs::File::open(&session).unwrap())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            )
         };
-        let mut agent = spawn("my daemon notes");
-        let mut broker = spawn("daemon");
+        let agent = spawn("my daemon notes");
+        let broker = spawn("daemon");
+        let (agent_pid, broker_pid) = (agent.0.id(), broker.0.id());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        for pid in [agent.id(), broker.id()] {
+        for pid in [agent_pid, broker_pid] {
             while !std::fs::read(format!("/proc/{pid}/cmdline"))
                 .unwrap_or_default()
                 .starts_with(program.as_os_str().as_encoded_bytes())
@@ -1008,11 +1014,6 @@ fi
             .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
             .output()
             .unwrap();
-        let (agent_pid, broker_pid) = (agent.id(), broker.id());
-        for child in [&mut agent, &mut broker] {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
         assert!(output.status.success());
         let stdout = String::from_utf8(output.stdout).unwrap();
         let held_by = |pid: u32| {
@@ -1301,7 +1302,7 @@ mv() {
         moved=yes
         ( sh -c "$B_SCRIPT" > "$OUT/b" 2>&1; echo $? > "$OUT/b.status" ) &
         i=0
-        while [ ! -e "$OUT/b.status" ] && [ $i -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+        while [ ! -e "$OUT/b.status" ] && [ $i -lt 6 ]; do sleep 0.05; i=$((i + 1)); done
     fi
     command mv "$@"
 }
@@ -1415,7 +1416,7 @@ ln() {
         let dir = peer.path().join(".local/state/llm-sessions");
         std::fs::create_dir_all(dir.join("origin-id.lock")).unwrap();
         std::fs::write(dir.join("origin-id"), "not a uuid\n").unwrap();
-        let output = init_output(&host, OriginInit::Repair, peer.path());
+        let output = shimmed_init(&host, OriginInit::Repair, peer.path(), "sleep() { :; }");
         assert!(!output.status.success(), "{output:?}");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("origin-id.lock"),
@@ -1496,7 +1497,10 @@ ln() {
             (OriginInit::Repair, None),
             (OriginInit::Repair, Some("not a uuid\n")),
         ] {
-            let script = host.init_script(init);
+            let script = format!(
+                "sleep() {{ command sleep 0.02; }}\n{}",
+                host.init_script(init)
+            );
             for _ in 0..5 {
                 let peer = tempfile::tempdir().unwrap();
                 let dir = peer.path().join(".local/state/llm-sessions");

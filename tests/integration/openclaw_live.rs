@@ -1,6 +1,6 @@
 //! Opt-in check against a real store: read-only, prints counts never content.
 //!
-//! `OPENCLAW_LIVE_HOME=$HOME cargo test --test openclaw_live -- --ignored --nocapture`
+//! `OPENCLAW_LIVE_HOME=$HOME cargo test --test integration openclaw_live -- --ignored --nocapture`
 
 use llm_sessions::model::Block;
 use llm_sessions::source::{Source, openclaw::OpenClaw};

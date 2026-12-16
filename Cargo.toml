@@ -116,6 +116,11 @@ similar_names = "allow"
 # would spread type noise through every signature for no caller.
 implicit_hasher = "allow"
 
+[profile.dev]
+# Keep file:line backtraces locally while cutting link time and target/ disk
+# usage; CI overrides this via CARGO_PROFILE_DEV_DEBUG=0.
+debug = "line-tables-only"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

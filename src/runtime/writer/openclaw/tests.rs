@@ -460,32 +460,47 @@ fn websocket_post_dispatch_timeout_never_falls_back() {
 
 #[test]
 fn http_post_dispatch_timeout_does_not_retry_the_turn() {
-    let listener = listener();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (listener, url) = sentinel();
+    let (done, finished) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        // A timeout during discovery must fail the test, not strand accept().
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        let accept = || loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+                    break stream;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "missing HTTP request");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("accept mock request: {error}"),
+            }
+        };
+        let mut stream = accept();
         assert_eq!(read_http(&mut stream).first_line, "GET /v1/models HTTP/1.1");
         let body = inventory().1.to_string();
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         drop(stream);
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept();
         assert_eq!(
             read_http(&mut stream).first_line,
             "POST /v1/chat/completions HTTP/1.1"
         );
-        thread::sleep(Duration::from_millis(200));
-        listener.set_nonblocking(true).unwrap();
+        finished.recv_timeout(TIMEOUT).unwrap();
         untouched(&listener);
     });
     assert_kind(
         harness(None, Some(url)).deliver_resolved(
             "hello\nworld",
-            Duration::from_millis(100),
+            Duration::from_secs(1),
             Some("secret-token"),
             None,
         ),
         FailureKind::Timeout,
     );
+    done.send(()).unwrap();
     server.join().unwrap();
 }
 

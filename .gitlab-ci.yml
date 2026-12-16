@@ -2,63 +2,204 @@
 # to gain from a build matrix.
 
 # Matches rust-toolchain.toml, so jobs start with the pinned toolchain instead
-# of downloading it. If the two drift, `rustup toolchain install` below still
-# installs whatever the file names; it is only slower.
-image: rust:1.96.0
+# of downloading it. If the two drift, `.ensure_toolchain` below falls back to
+# `rustup toolchain install`; it is only slower.
+image: rust:${RUST_VERSION}
 
 variables:
+  RUST_VERSION: "1.96.0"
+  CARGO_AUDIT_VERSION: "0.23.0"
+  CARGO_AUDIT_SHA256: "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
+  SCCACHE_VERSION: "0.21.0"
+  SCCACHE_SHA256: "178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80"
+  NEXTEST_VERSION: "0.9.154"
+  NEXTEST_SHA256: "20e8811cceb5e48aadaec635b5f8429933d358ab701891f2eebb31a8e1c080a1"
   CARGO_HOME: $CI_PROJECT_DIR/.cargo
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "5"
+  SCCACHE_DIR: $CI_PROJECT_DIR/.sccache
+  SCCACHE_CACHE_SIZE: "1500M"
+  GIT_DEPTH: "1"
+  FF_USE_FASTZIP: "true"
+  CACHE_COMPRESSION_LEVEL: "fastest"
 
-# Cache downloads only; restored build timestamps can hide stale binaries.
-cache:
-  key:
-    prefix: cargo-downloads
-    files:
-      - Cargo.lock
-  paths:
-    - .cargo/registry
-    - .cargo/git
+# Run MR pipelines when an MR is open, never both a branch push pipeline and an
+# MR pipeline for the same commit. Auto-cancel superseded pipelines on new pushes.
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"
+      when: never
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "schedule"
 
 default:
-  before_script:
-    # Installs the toolchain and components rust-toolchain.toml names (or
-    # RUSTUP_TOOLCHAIN, where a job overrides it); a no-op when present.
-    - rustup toolchain install
-    - rustc --version && cargo --version
+  interruptible: true
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - scheduler_failure
+      - api_failure
 
 stages:
   - check
   - test
   - publish
 
-# Tag pipelines publish only; validate the commit in its branch pipeline first.
+# Tag pipelines publish only; validate the commit in its branch/MR pipeline first.
 .non_tag:
   rules:
     - if: $CI_COMMIT_TAG
       when: never
     - when: on_success
 
+# Reuse the preinstalled container toolchain when it matches rust-toolchain.toml
+# so jobs do not hit static.rust-lang.org or download unused components.
+.ensure_toolchain: &ensure_toolchain
+  - |
+    CHANNEL=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+    if ls -d "${RUSTUP_HOME:-/usr/local/rustup}/toolchains/${CHANNEL}-"* >/dev/null 2>&1; then
+      export RUSTUP_TOOLCHAIN="$CHANNEL"
+    else
+      rustup toolchain install
+    fi
+    rustc --version && cargo --version
+
+# Cache archives, not executables. Verify the pinned digest on every restore.
+.install_tool: &install_tool
+  - |
+    mkdir -p "$CI_PROJECT_DIR/.ci-bin"
+    install_tool() {
+      local bin="$CI_PROJECT_DIR/.ci-bin/$1" archive="$CI_PROJECT_DIR/.ci-bin/$1.tar.gz"
+      if ! echo "$2  $archive" | sha256sum --check --status; then
+        curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "$3"
+        echo "$2  $archive" | sha256sum --check
+      fi
+      tar -xOzf "$archive" "$4" > "$bin"
+      chmod +x "$bin"
+    }
+
+# Shared setup for compiled Rust jobs:
+# - Cache compressed crate downloads (.crate tarballs + sparse index) rather
+#   than tens of thousands of unpacked source files in .cargo/registry/src.
+# - Cache compiled third-party dependencies in target/debug/{deps,build,.fingerprint}
+#   keyed by job + Rust version + Cargo.lock (workspace artifacts are pruned on
+#   exit so the cache stays bounded and warm code-change runs skip all ~375
+#   dependency builds and build scripts).
+# - Also keep content-addressed sccache (shared across `test`, `lean`, and
+#   Cargo.lock bumps) so lockfile changes still hit cached C/Rust objects.
+# - Cache pinned, SHA256-verified prebuilt binaries for sccache and cargo-nextest.
+.rust_build:
+  extends: .non_tag
+  needs: []
+  cache:
+    - key: "archives-sccache-${SCCACHE_VERSION}-nextest-${NEXTEST_VERSION}"
+      paths:
+        - .ci-bin/sccache.tar.gz
+        - .ci-bin/cargo-nextest.tar.gz
+      policy: pull-push
+      when: always
+    - key: "cargo-cache-v1"
+      paths:
+        - .cargo/registry/cache
+        - .cargo/registry/index
+        - .cargo/git/db
+      policy: pull-push
+      when: always
+    - key: "sccache-rust-${RUST_VERSION}"
+      paths:
+        - .sccache
+      policy: pull-push
+      when: always
+    - key:
+        prefix: "target-${CI_JOB_NAME}-rust-${RUST_VERSION}"
+        files:
+          - Cargo.lock
+      paths:
+        - target/debug/deps
+        - target/debug/build
+        - target/debug/.fingerprint
+      policy: pull-push
+      when: always
+  before_script:
+    - *ensure_toolchain
+    - cargo clippy --version >/dev/null 2>&1 || rustup component add clippy
+    - *install_tool
+    - |
+      install_tool sccache "$SCCACHE_SHA256" \
+        "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+        "sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl/sccache"
+      install_tool cargo-nextest "$NEXTEST_SHA256" \
+        "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+        cargo-nextest
+      export PATH="$CI_PROJECT_DIR/.ci-bin:$PATH"
+      export RUSTC_WRAPPER="$CI_PROJECT_DIR/.ci-bin/sccache"
+      trap 'rc=$?; sccache --stop-server || true; rm -rf target/debug/deps/llm_sessions-* target/debug/deps/libllm_sessions-* target/debug/deps/integration-* target/debug/.fingerprint/llm-sessions-*; exit "$rc"' EXIT
+      sccache --zero-stats || true
+
+# Formatting needs no Cargo registry cache and no clippy download.
 fmt:
   stage: check
   extends: .non_tag
+  needs: []
+  cache: []
+  before_script:
+    - *ensure_toolchain
+    - rustfmt --version >/dev/null 2>&1 || rustup component add rustfmt
   script:
     - cargo fmt --all --check
 
-clippy:
+# Non-blocking: a new RustSec advisory can land against an unchanged lockfile,
+# and that should surface as a warning rather than fail unrelated merges.
+# Uses the pinned prebuilt static binary + isolated cache instead of compiling
+# cargo-audit from source on every run.
+audit:
   stage: check
   extends: .non_tag
+  needs: []
+  allow_failure: true
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo-audit
+  cache:
+    - key: "archive-cargo-audit-${CARGO_AUDIT_VERSION}"
+      paths:
+        - .ci-bin/cargo-audit.tar.gz
+        - .cargo-audit/advisory-db
+      policy: pull-push
+      when: always
   script:
-    - cargo clippy --all-targets -- -D warnings
+    - *install_tool
+    - |
+      install_tool cargo-audit "$CARGO_AUDIT_SHA256" \
+        "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${CARGO_AUDIT_VERSION}/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}.tgz" \
+        "cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}/cargo-audit"
+      "$CI_PROJECT_DIR/.ci-bin/cargo-audit" audit
 
+# Default-feature checks and full test suite in one target directory so clippy,
+# rustdoc, and tests reuse build scripts, proc-macros, and crate metadata
+# instead of compiling the dependency tree three separate times.
 # Broken intra-doc links are dead references in the architecture notes.
-doc:
-  stage: check
-  extends: .non_tag
+test:
+  stage: test
+  extends: .rust_build
   variables:
     RUSTDOCFLAGS: "-D warnings"
   script:
+    - cargo clippy --all-targets --locked -- -D warnings
     - cargo doc --no-deps --document-private-items --locked
+    # The HTTPS proxy regression uses isolated Python/OpenSSL fixtures.
+    - |
+      if ! command -v python3 >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
+        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 openssl ca-certificates
+      fi
+    - cargo nextest run --profile ci --all-targets --locked
 
 # The lean build: no `serve` feature. Shipped (normal) dependencies never
 # pull tokio or axum — asserted below; the --all-targets builds here still
@@ -67,36 +208,24 @@ doc:
 # compile list.
 lean:
   stage: test
-  extends: .non_tag
+  extends: .rust_build
   script:
-    - cargo clippy --all-targets --no-default-features -- -D warnings
-    - cargo test --all-targets --no-default-features
+    - cargo clippy --all-targets --no-default-features --locked -- -D warnings
+    - cargo nextest run --profile ci --all-targets --no-default-features --locked
     - test "$(cargo tree --locked -e normal --no-default-features | grep -cE 'tokio|axum|tower')" = 0
-
-test:
-  stage: test
-  extends: .non_tag
-  script:
-    # The HTTPS proxy regression uses isolated Python/OpenSSL fixtures.
-    - apt-get update && apt-get install -y --no-install-recommends python3 openssl ca-certificates
-    - cargo test --all-targets
-
-# Non-blocking: a new RustSec advisory can land against an unchanged lockfile,
-# and that should surface as a warning rather than fail unrelated merges.
-audit:
-  stage: check
-  extends: .non_tag
-  allow_failure: true
-  script:
-    - cargo install cargo-audit --locked
-    - cargo audit
 
 publish:
   stage: publish
+  interruptible: false
+  cache: []
+  variables:
+    CARGO_HOME: /usr/local/cargo
   rules:
     - if: $CI_COMMIT_TAG
   environment:
     name: publish
     url: https://crates.io/crates/llm-sessions
+  before_script:
+    - *ensure_toolchain
   script:
     - cargo publish --locked
