@@ -330,6 +330,8 @@ llm-sessions keys revoke <id>    # takes effect immediately without restarting s
   agent's answer; until then it stays `pending`. A second message to a
   session whose delivery is still pending gets `409`.
 - Token (≥16 chars) or an active scoped API key required. `--no-auth` works on loopback only.
+  Under `--no-auth`, `/v1/stream` accepts only same-origin browser connections,
+  regardless of `--cors-origin`. Clients without an `Origin` header still work.
 - Scoped keys (`llm-sessions keys`) are read-only by construction: they are
   checked per-request (`401` missing/invalid/revoked/expired, `403` wrong scope)
   and never reach `--allow-insert` or `/v1/federation/*`. HTTP revocation takes

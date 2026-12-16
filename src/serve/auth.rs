@@ -173,6 +173,11 @@ pub(super) async fn bearer_or_query(
     mut request: Request,
     next: Next,
 ) -> Response {
+    // Unlike HTTP reads, a browser WebSocket is not gated by CORS. A foreign
+    // page can connect directly to loopback with a perfectly valid Host.
+    if !app.auth.is_enforced() && !same_origin(request.headers()) {
+        return ApiError::forbidden("untrusted WebSocket Origin").into_response();
+    }
     match authenticate(&app, &request, true) {
         Ok(principal) => {
             request.extensions_mut().insert(principal);
@@ -180,6 +185,28 @@ pub(super) async fn bearer_or_query(
         }
         Err(error) => error.into_response(),
     }
+}
+
+fn same_origin(headers: &axum::http::HeaderMap) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return true; // Non-browser client.
+    };
+    // serve speaks plain HTTP. Compare the entire authority, not just the
+    // loopback address: even a different local port is a different origin.
+    let Some(authority) = origin.to_str().ok().and_then(|s| s.strip_prefix("http://")) else {
+        return false;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
+        return false;
+    };
+    let Some((name, port)) = http_authority(authority) else {
+        return false;
+    };
+    origins.next().is_none()
+        && http_authority(host).is_some_and(|(target, target_port)| {
+            name.eq_ignore_ascii_case(target) && port == target_port
+        })
 }
 
 /// Require a specific scope on an already-authenticated request (`403` on miss).
@@ -302,8 +329,7 @@ fn extract_bearer(request: &Request, allow_query: bool) -> Option<String> {
 ///
 /// Loopback binds are still reachable from the browser: a page can point a
 /// name it controls at 127.0.0.1 (DNS rebinding) and read transcripts
-/// same-origin, and a WebSocket needs no CORS at all. Both require the
-/// attacker's hostname in `Host`, so only loopback names pass. With auth
+/// same-origin. Rebinding requires the attacker's hostname in `Host`. With auth
 /// enforced the check is skipped: a reverse proxy legitimately rewrites `Host`.
 pub(super) async fn valid_host(
     State(app): State<Arc<App>>,
@@ -322,20 +348,32 @@ pub(super) async fn valid_host(
     next.run(request).await
 }
 
-/// `Host` is `name` or `name:port`, IPv6 names bracketed.
+/// Split `name` or `name:port`, leaving bracketed IPv6 names intact.
+fn http_authority(value: &str) -> Option<(&str, u16)> {
+    match value.rsplit_once(':') {
+        Some((name, port)) if !value.ends_with(']') => {
+            if !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((name, port.parse().ok()?))
+        }
+        _ => Some((value, 80)),
+    }
+}
+
 fn loopback_host(value: &str) -> bool {
-    let name = match value.rsplit_once(':') {
-        // `127.0.0.1:8787`, `[::1]:8787`; a bare IPv6 address has several
-        // colons and no port, so only split when the left side is not itself
-        // an address.
-        Some((name, _)) if name.starts_with('[') || !name.contains(':') => name,
-        _ => value,
+    let Some((name, _)) = http_authority(value) else {
+        return false;
     };
-    let name = name.trim_matches(['[', ']']);
-    name == "localhost"
+    if let Some(ip) = name.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return ip
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| std::net::IpAddr::V6(ip).to_canonical().is_loopback());
+    }
+    name.eq_ignore_ascii_case("localhost")
         || name
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[derive(Deserialize)]
@@ -349,6 +387,21 @@ mod tests {
 
     fn at(address: &str) -> SocketAddr {
         address.parse().unwrap()
+    }
+
+    #[test]
+    fn browser_origins_compare_effective_http_ports() {
+        for (host, origin) in [
+            ("localhost:80", "http://localhost"),
+            ("[::1]", "http://[::1]:80"),
+            ("[::1]:8787", "http://[::1]:8787"),
+        ] {
+            assert!(loopback_host(host));
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(header::HOST, host.parse().unwrap());
+            headers.insert(header::ORIGIN, origin.parse().unwrap());
+            assert!(same_origin(&headers));
+        }
     }
 
     #[test]
