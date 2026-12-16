@@ -1,4 +1,3 @@
-#![cfg(all(feature = "serve", feature = "http"))]
 //! End-to-end verification of scoped API keys against the real `llm-sessions`
 //! binary: default-closed startup, per-scope authorization, whoami, stats,
 //! `redacted` stub flag, hot revocation without restart, and audit log.
