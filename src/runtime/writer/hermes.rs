@@ -961,15 +961,12 @@ mod tests {
         let server = Server::start(vec![
             Reply::json(404, "missing"),
             Reply {
-                delay: Duration::from_millis(600),
+                delay: Duration::from_secs(2),
                 ..Reply::json(200, CHAT_CAPABILITIES)
             },
         ]);
         assert_eq!(
-            kind(deliver(
-                &server.harness("context"),
-                Duration::from_millis(250)
-            )),
+            kind(deliver(&server.harness("context"), Duration::from_secs(1))),
             FailureKind::Timeout
         );
         assert_eq!(server.finish().len(), 2);
@@ -1088,14 +1085,11 @@ mod tests {
     #[test]
     fn admission_timeout_does_not_fallback_or_retry() {
         let server = Server::start(vec![Reply {
-            delay: Duration::from_millis(600),
+            delay: Duration::from_secs(2),
             ..Reply::json(202, ADMITTED)
         }]);
         assert_eq!(
-            kind(deliver(
-                &server.harness("context"),
-                Duration::from_millis(250)
-            )),
+            kind(deliver(&server.harness("context"), Duration::from_secs(1))),
             FailureKind::Timeout
         );
         assert_eq!(server.finish().len(), 1);
@@ -1105,19 +1099,19 @@ mod tests {
     fn fallback_shares_the_original_deadline() {
         let server = Server::start(vec![
             Reply {
-                delay: Duration::from_millis(350),
+                delay: Duration::from_millis(1500),
                 ..Reply::json(404, "missing")
             },
             Reply::json(200, CHAT_CAPABILITIES),
             Reply {
-                delay: Duration::from_millis(450),
+                delay: Duration::from_millis(1500),
                 ..Reply::json(200, CHAT_OK)
             },
         ]);
         assert_eq!(
             kind(deliver(
                 &server.harness("context"),
-                Duration::from_millis(650)
+                Duration::from_millis(2500)
             )),
             FailureKind::Timeout
         );
@@ -1281,14 +1275,14 @@ mod tests {
         );
         assert_eq!(server.finish().len(), 1);
         let server = Server::start(vec![Reply {
-            delay: Duration::from_millis(600),
+            delay: Duration::from_secs(2),
             ..Reply::sse(": keepalive\n\n")
         }]);
         assert_eq!(
             kind(observe(
                 &server.harness("context"),
                 None,
-                Duration::from_millis(250)
+                Duration::from_secs(1)
             )),
             FailureKind::Timeout
         );
@@ -1302,14 +1296,14 @@ mod tests {
             ": keepalive\n\n".repeat(20)
         );
         let server = Server::start(vec![Reply {
-            body_delay: Duration::from_millis(600),
+            body_delay: Duration::from_secs(2),
             ..Reply::sse(&body)
         }]);
         assert_eq!(
             kind(observe(
                 &server.harness("context"),
                 None,
-                Duration::from_millis(250)
+                Duration::from_secs(1)
             )),
             FailureKind::Timeout
         );
