@@ -414,6 +414,12 @@ pub fn resume_command(
     session: &SessionSummary,
     sources: &[Box<dyn Source>],
 ) -> Option<Vec<String>> {
+    // agy resolves its store on this machine; never export a local HOME to a peer.
+    if session.source == SourceId::Agy
+        && (!session.is_local() || session.subagent || session.liveness.is_running())
+    {
+        return None;
+    }
     let mut command = source::find(sources, session.source)?.resume_command(&session.id)?;
     if session.is_local() {
         return Some(command);
@@ -493,6 +499,9 @@ pub fn insert_command(
         // Local delivery is `runtime::insert::local_command`'s business;
         // this route exists to reach another machine over SSH.
         return Err("a local session is delivered in place, not over ssh".into());
+    }
+    if session.source == SourceId::Agy {
+        return Err("agy account ownership cannot be verified over ssh".into());
     }
     if session.subagent {
         return Err("a subagent takes messages from its parent, not from here".into());

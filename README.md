@@ -58,12 +58,26 @@ CLI/TUI.
 | Goose | `~/.local/share/goose/sessions/*.jsonl` + `projects.json` |
 | Cursor CLI | `~/.cursor/projects/*/agent-transcripts/**/*.jsonl` |
 | Gemini CLI | `~/.gemini/tmp/<hash>/chats/*.json` |
+| Antigravity CLI (`agy`) | `~/.gemini/antigravity-cli/` and T3's isolated `antigravity-acp` stores |
 | Hermes | `~/.hermes/state.db` |
 | OpenClaw | `~/.openclaw/agents/*/sessions/*.jsonl` + `sessions.json` |
 
 Missing agents are skipped; a failing source shows a status-bar warning.
 Warnings you have already seen can be silenced (see [Warnings](#warnings)).
-Not supported: Cursor GUI, Antigravity, Devin.
+Not supported: Cursor GUI, Antigravity GUI, Devin.
+
+`source:agy` reads the CLI 1.5 SQLite summary index and opens individual
+`conversations/<uuid>.db` files on demand. The first local workspace URI
+identifies the project. Text, tool calls and generic text results are supported;
+other step types show metadata only. Missing bodies and legacy `.pb` files
+cannot be opened. Gemini CLI history is separate.
+
+T3 profiles under `~/.t3/userdata/providers/antigravity/<sha256>/antigravity-acp`
+use `uuid@sha256` IDs, including parent links. A matching provider instance ID
+in T3 settings labels the row; otherwise the digest prefix is shown. ACP sessions
+are browse-only: `agy --conversation` cannot select ACP's application directory.
+Shell-only SSH peers can list the native index; install `llm-sessions` on the
+peer to read transcripts or discover T3 profiles. Remote agy writes are refused.
 
 ## Commands
 
@@ -144,6 +158,11 @@ on every write (30 min overall timeout). One writer per conversation:
   Without an API binding, the existing idle-only CLI path remains; attached
   native sessions are refused (use `J`).
 - **OpenCode**: sends via the live client's loopback server, else `opencode run --session <id>`.
+- **Antigravity CLI**: local, idle native conversations only. Resume uses
+  `agy --conversation`; insertion adds `--disable-slash-commands` and a single
+  `--print` argument. An open conversation database identifies a live session;
+  cwd alone cannot distinguish profiles. Any detected agy process blocks
+  headless insertion because a session can remain in memory without an open file.
 
 SSH sessions work too, including SSH-only multi-hop routes. No remote
 `llm-sessions` binary is required for sending. Discovery retains the exact OMP

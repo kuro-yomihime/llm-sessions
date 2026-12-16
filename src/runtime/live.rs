@@ -5,8 +5,8 @@
 //!
 //! 1. **Open descriptors.** OMP keeps an fd on the exact session JSONL it is
 //!    writing, so `/proc/<pid>/fd` gives an *exact* process↔session join.
-//!    `OpenCode` holds only the shared `opencode.db`, so database-backed agents
-//!    can never be joined this way.
+//!    agy has one database per conversation; a shared database like
+//!    `opencode.db` cannot identify an individual session.
 //! 2. **Process ancestry.** A tmux pane's pid is an ancestor of the agent it
 //!    launched, so walking `ppid` up to a known pane pid yields the pane
 //!    address.
@@ -261,6 +261,7 @@ impl Fleet {
         for process in &self.processes {
             for open in &process.open_sessions {
                 if let Some(&index) = by_path.get(open)
+                    && (process.agent == SourceId::Agy) == (sessions[index].source == SourceId::Agy)
                     && claimed_session.insert(index)
                 {
                     sessions[index].liveness = Liveness::Live { pid: process.pid };
@@ -277,7 +278,9 @@ impl Fleet {
                         });
                     }
                     claimed_pid.insert(process.pid);
-                    break;
+                    if process.agent != SourceId::Agy {
+                        break;
+                    }
                 }
             }
         }
@@ -313,7 +316,8 @@ impl Fleet {
         // otherwise never match the repository its sessions were filed under.
         let mut resolver = crate::catalog::workspace::Resolver::new();
         for process in &self.processes {
-            if claimed_pid.contains(&process.pid) {
+            // ACP instances in different accounts can share a cwd.
+            if process.agent == SourceId::Agy || claimed_pid.contains(&process.pid) {
                 continue;
             }
             let Some(cwd) = process.cwd.as_deref() else {
@@ -396,6 +400,13 @@ fn age(updated: time::OffsetDateTime, now: time::OffsetDateTime) -> Duration {
 fn agent_of(proc: &Proc, pid: u32) -> Option<SourceId> {
     let argv = proc.argv(pid)?;
     if argv
+        .first()
+        .and_then(|arg| Path::new(arg).file_name())
+        .is_some_and(|name| name == "agy")
+    {
+        return Some(SourceId::Agy);
+    }
+    if argv
         .iter()
         .any(|arg| arg.starts_with("__omp_worker") || arg == "daemon")
     {
@@ -437,8 +448,11 @@ fn open_files(descriptors: Vec<PathBuf>) -> Vec<PathBuf> {
     descriptors
         .into_iter()
         .filter(|path| {
-            path.extension()
-                .is_some_and(|ext| ext == "jsonl" || ext == "json")
+            path.extension().is_some_and(|ext| {
+                ext == "jsonl"
+                    || ext == "json"
+                    || (ext == "db" && path.parent().is_some_and(|p| p.ends_with("conversations")))
+            })
         })
         .collect()
 }
@@ -763,6 +777,45 @@ mod tests {
         assert_eq!(sessions[1].liveness, Liveness::Stale);
     }
 
+    #[test]
+    fn agy_acp_matches_only_the_open_profile_and_inherits_parent_liveness() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("42");
+        fs::create_dir_all(pid.join("fd")).unwrap();
+        fs::write(pid.join("cmdline"), b"/bin/agy\0acp\0--worker\0").unwrap();
+        std::os::unix::fs::symlink("/w", pid.join("cwd")).unwrap();
+        std::os::unix::fs::symlink("/a/conversations/kid.db", pid.join("fd/3")).unwrap();
+        let mut fleet = Fleet::default();
+        fleet.refresh_from(&Proc::at(dir.path()));
+        assert_eq!(fleet.processes()[0].agent, SourceId::Agy);
+        let mut rows = [
+            session(
+                SourceId::Agy,
+                "parent@a",
+                "/w",
+                "/a/conversations/parent.db",
+                1,
+            ),
+            session(SourceId::Agy, "kid@a", "/w", "/a/conversations/kid.db", 1),
+            session(
+                SourceId::Agy,
+                "kid@b",
+                "/w",
+                "/b/conversations/kid.db",
+                999_900,
+            ),
+        ];
+        rows[1].subagent = true;
+        rows[1].parent = Some("parent@a".into());
+        fleet.attribute(&mut rows, now());
+        assert_eq!(rows[0].liveness, Liveness::Live { pid: 42 });
+        assert_eq!(rows[1].liveness, Liveness::Live { pid: 42 });
+        assert!(!rows[2].liveness.is_running());
+        assert_eq!(
+            crate::runtime::insert::route(&rows[2], None, &fleet, "fixture"),
+            Err(crate::runtime::insert::Refusal::Unknown)
+        );
+    }
     #[test]
     fn this_process_reads_its_own_cpu_time_and_parent() {
         let proc = Proc::system();

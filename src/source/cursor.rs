@@ -193,7 +193,7 @@ fn project_workspace(project_dir: &Path) -> Result<Option<PathBuf>> {
 
 /// Parse Cursor's `repo.json` URI without treating `+` as a space as form
 /// decoders do. Cursor records local `file://` URIs, not remote URI authorities.
-fn file_uri_path(uri: &str) -> Option<PathBuf> {
+pub(super) fn file_uri_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let encoded_path = if rest.starts_with('/') {
         rest.to_owned()

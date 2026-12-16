@@ -100,6 +100,12 @@ pub fn route(
         return Err(Refusal::Subagent);
     }
     let Some(pid) = session.liveness.pid() else {
+        // agy can retain a conversation in memory without an open descriptor.
+        if session.source == SourceId::Agy
+            && fleet.processes().iter().any(|p| p.agent == SourceId::Agy)
+        {
+            return Err(Refusal::Unknown);
+        }
         let command = source
             .and_then(|source| source.insert_command(&session.id, message))
             .ok_or(Refusal::Unsupported(session.source))?;

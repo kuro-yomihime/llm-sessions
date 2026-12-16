@@ -55,6 +55,7 @@ registry! {
     Goose = "goose", "goos";
     Cursor = "cursor", "curs";
     Gemini = "gemini", "gmni";
+    Agy = "agy", "agy ";
     Hermes = "hermes", "herm";
     OpenClaw = "openclaw", "claw";
 }
