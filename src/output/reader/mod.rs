@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 use time::UtcOffset;
 // Outside `wrap` and `table`, only tests wrap without laying tables out.
+pub(crate) use wrap::cell_width;
 #[cfg(test)]
 pub(crate) use wrap::wrap_rendered;
 pub use wrap::{elide, fit, truncate, truncate_cells};

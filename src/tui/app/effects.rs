@@ -19,7 +19,7 @@ impl App {
             let Some(position) = self
                 .sessions
                 .iter()
-                .position(|s| s.is_local() && s.identity() == *key)
+                .position(|s| s.is_local() && s.key() == *key)
             else {
                 continue;
             };
@@ -139,7 +139,7 @@ impl App {
             self.status = Some("empty message; nothing sent".into());
             return;
         }
-        let Some(session) = self.sessions.iter().find(|s| s.identity() == *target) else {
+        let Some(session) = self.sessions.iter().find(|s| s.key() == *target) else {
             self.status = Some("that session is gone; nothing sent".into());
             return;
         };
