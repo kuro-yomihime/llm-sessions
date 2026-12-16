@@ -589,7 +589,8 @@ mod tests {
         let db = dir.path().join("store.db");
         let conn = Connection::open(&db).expect("fixture database");
         conn.execute_batch(
-            "CREATE TABLE project(id TEXT PRIMARY KEY, worktree TEXT);
+            "PRAGMA synchronous = OFF; PRAGMA journal_mode = OFF;
+             CREATE TABLE project(id TEXT PRIMARY KEY, worktree TEXT);
              CREATE TABLE session(
                 id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, directory TEXT,
                 title TEXT, agent TEXT, model TEXT, cost REAL, tokens_input INTEGER,
@@ -649,7 +650,8 @@ mod tests {
         let connection = Connection::open(&db).expect("fixture database");
         connection
             .execute_batch(
-                "ALTER TABLE session ADD COLUMN summary_additions INTEGER;
+                "PRAGMA synchronous = OFF; PRAGMA journal_mode = OFF;
+                 ALTER TABLE session ADD COLUMN summary_additions INTEGER;
                  ALTER TABLE session ADD COLUMN summary_deletions INTEGER;
                  ALTER TABLE session ADD COLUMN summary_files INTEGER;
                  UPDATE session
@@ -701,7 +703,8 @@ mod tests {
         let connection = Connection::open(&db).expect("fixture database");
         connection
             .execute_batch(
-                "CREATE TABLE session_v2(id TEXT PRIMARY KEY, time_archived INTEGER);
+                "PRAGMA synchronous = OFF; PRAGMA journal_mode = OFF;
+                 CREATE TABLE session_v2(id TEXT PRIMARY KEY, time_archived INTEGER);
                  CREATE TABLE session_message(session_id TEXT);
                  INSERT INTO session_v2 VALUES ('s', NULL);",
             )
@@ -746,7 +749,8 @@ mod tests {
         let (_dir, db) = fixture();
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch(
-            "CREATE TABLE session_v2 AS SELECT *, CAST(NULL AS TEXT) AS path FROM session WHERE 0;
+            "PRAGMA synchronous = OFF; PRAGMA journal_mode = OFF;
+             CREATE TABLE session_v2 AS SELECT *, CAST(NULL AS TEXT) AS path FROM session WHERE 0;
              CREATE TABLE session_message(id TEXT, session_id TEXT, type TEXT, seq INTEGER, data TEXT);
              INSERT INTO session_v2 SELECT *, NULL FROM session;
              UPDATE session_v2 SET title = 'v2' WHERE id = 's';
@@ -781,7 +785,8 @@ mod tests {
         let (_dir, db) = fixture();
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch(
-            "DROP TABLE part; DROP TABLE message; DROP TABLE session;
+            "PRAGMA synchronous = OFF; PRAGMA journal_mode = OFF;
+             DROP TABLE part; DROP TABLE message; DROP TABLE session;
              CREATE TABLE session_v2(id TEXT PRIMARY KEY, time_archived INTEGER);
              CREATE TABLE session_message(session_id TEXT);
              INSERT INTO session_v2 VALUES ('s', NULL);",

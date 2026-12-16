@@ -829,6 +829,8 @@ mod tests {
         );
         let db = dir.join(AGENT_DB);
         let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA journal_mode = OFF;")
+            .unwrap();
         conn.execute_batch(LIVE_SCHEMA).unwrap();
         let entry = r#"{"label":"redacted label","sessionId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","model":"glm-5.3-flash","modelProvider":"zai","systemPromptReport":{"workspaceDir":"/workspace/redacted"},"inputTokens":75572,"outputTokens":7,"totalTokens":75707,"cacheRead":128,"cacheWrite":0,"estimatedCostUsd":0.25}"#;
         conn.execute(

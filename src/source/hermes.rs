@@ -452,7 +452,8 @@ mod tests {
         std::fs::create_dir_all(db.parent().expect("parent")).expect("create");
         let conn = Connection::open(&db).expect("fixture database");
         conn.execute_batch(
-            "CREATE TABLE sessions(
+            "PRAGMA synchronous = OFF; PRAGMA journal_mode = OFF;
+             CREATE TABLE sessions(
                 id TEXT PRIMARY KEY, source TEXT, model TEXT, parent_session_id TEXT,
                 started_at REAL, ended_at REAL, input_tokens INTEGER, output_tokens INTEGER,
                 estimated_cost_usd REAL, actual_cost_usd REAL, title TEXT, cwd TEXT,

@@ -1,4 +1,3 @@
-#![cfg(all(feature = "serve", feature = "http"))]
 //! Verify the real client through TLS termination and a proxy path prefix.
 use std::process::Command;
 

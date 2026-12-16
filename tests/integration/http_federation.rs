@@ -1,8 +1,8 @@
-#![cfg(all(feature = "serve", feature = "http"))]
 //! Real HTTP servers and CLI observers, isolated from the user's stores.
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -139,16 +139,25 @@ fn spawn_ready(mut cmd: Command, log: &Path) -> Server {
             let _ = child.wait();
             panic!("server readiness timeout: {text}");
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
+fn client() -> &'static reqwest::blocking::Client {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap()
+    })
+}
+
 fn get(server: &Server, path: &str, query: &[(&str, &str)]) -> (u16, Value) {
-    let response = reqwest::blocking::Client::new()
+    let response = client()
         .get(format!("{}{path}", server.url))
         .bearer_auth(TOKEN)
         .query(query)
-        .timeout(Duration::from_secs(15))
         .send()
         .unwrap();
     let status = response.status().as_u16();

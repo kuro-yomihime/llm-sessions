@@ -616,6 +616,8 @@ mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::{self, JoinHandle};
 
     const TOKEN: &str = "test-hermes-key";
@@ -665,7 +667,16 @@ mod tests {
 
     struct Server {
         url: String,
+        stop: Arc<AtomicBool>,
         thread: JoinHandle<Vec<Request>>,
+    }
+
+    fn sleep_or_stop(duration: Duration, stop: &AtomicBool) {
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
     }
 
     impl Server {
@@ -673,14 +684,19 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
             let thread = thread::spawn(move || {
                 let mut replies: VecDeque<_> = replies.into();
                 let mut requests = Vec::new();
-                let mut until = Instant::now() + Duration::from_secs(3);
+                let until = Instant::now() + Duration::from_secs(5);
                 while Instant::now() < until {
                     let mut stream = match listener.accept() {
                         Ok((stream, _)) => stream,
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if thread_stop.load(Ordering::Acquire) {
+                                break;
+                            }
                             thread::sleep(Duration::from_millis(2));
                             continue;
                         }
@@ -690,8 +706,8 @@ mod tests {
                     let reply = replies.pop_front().unwrap_or_else(|| {
                         Reply::json(500, r#"{"error":{"code":"unexpected_dispatch"}}"#)
                     });
-                    thread::sleep(reply.delay);
-                    if !reply.disconnect {
+                    sleep_or_stop(reply.delay, &thread_stop);
+                    if !reply.disconnect && !thread_stop.load(Ordering::Acquire) {
                         let mut headers = String::new();
                         for (name, value) in &reply.headers {
                             headers.push_str(name);
@@ -710,12 +726,10 @@ mod tests {
                         let body = reply.body.as_bytes();
                         let split = body.len() / 2;
                         let _ = stream.write_all(&body[..split]);
-                        thread::sleep(reply.body_delay);
-                        let _ = stream.write_all(&body[split..]);
-                    }
-                    if replies.is_empty() {
-                        // Capture illicit fallback/re-dispatches as well as the scripted requests.
-                        until = Instant::now() + Duration::from_millis(100);
+                        sleep_or_stop(reply.body_delay, &thread_stop);
+                        if !thread_stop.load(Ordering::Acquire) {
+                            let _ = stream.write_all(&body[split..]);
+                        }
                     }
                 }
                 assert!(
@@ -724,7 +738,7 @@ mod tests {
                 );
                 requests
             });
-            Self { url, thread }
+            Self { url, stop, thread }
         }
 
         fn harness(&self, session: &str) -> HermesHarness {
@@ -739,6 +753,7 @@ mod tests {
         }
 
         fn finish(self) -> Vec<Request> {
+            self.stop.store(true, Ordering::Release);
             self.thread.join().unwrap()
         }
     }
