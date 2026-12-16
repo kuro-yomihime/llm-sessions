@@ -16,7 +16,7 @@ pub mod remote;
 pub mod t3;
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use time::OffsetDateTime;
@@ -180,12 +180,24 @@ pub fn find(sources: &[Box<dyn Source>], id: SourceId) -> Option<&dyn Source> {
     sources.iter().find(|s| s.id() == id).map(AsRef::as_ref)
 }
 
-/// First `limit` bytes of a file. Bounded so a 20 MB transcript costs one read.
-pub(crate) fn read_head(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; limit];
-    let mut file = File::open(path).map_err(io(path))?;
+struct FileSample {
+    head: Vec<u8>,
+    tail: Option<Vec<u8>>,
+    updated: OffsetDateTime,
+    size: u64,
+}
+
+fn open_with_meta(path: &Path) -> Result<(File, OffsetDateTime, u64)> {
+    let file = File::open(path).map_err(|e| io(path)(e))?;
+    let meta = file.metadata().map_err(|e| io(path)(e))?;
+    let updated = meta.modified().map_err(|e| io(path)(e))?;
+    Ok((file, updated.into(), meta.len()))
+}
+
+fn read_bytes(file: &mut File, path: &Path, limit: usize, size: u64) -> Result<Vec<u8>> {
+    let mut buf = vec![0; limit.min(usize::try_from(size).unwrap_or(usize::MAX))];
     let mut filled = 0;
-    while filled < limit {
+    while filled < buf.len() {
         match file.read(&mut buf[filled..]) {
             Ok(0) => break,
             Ok(n) => filled += n,
@@ -197,35 +209,52 @@ pub(crate) fn read_head(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// The first JSONL record, however long the line is.
-///
-/// Codex session headers embed the full base instructions, so the header line
-/// alone can run tens of kilobytes; a fixed head read would truncate it.
-/// `cap` bounds a pathological file.
-pub(crate) fn read_first_line(path: &Path, cap: usize) -> Result<Vec<u8>> {
-    use std::io::BufRead;
-    let file = File::open(path).map_err(io(path))?;
-    let mut line = Vec::new();
-    std::io::BufReader::new(file.take(cap as u64))
-        .read_until(b'\n', &mut line)
-        .map_err(io(path))?;
-    Ok(line)
+/// Allocate only as much as the file can supply.
+pub(crate) fn read_head(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    Ok(read_head_with_meta(path, limit)?.head)
 }
 
-/// Last `limit` bytes of a file, for records an agent appends late (titles,
-/// cost summaries). Shorter files are returned whole.
-pub(crate) fn read_tail(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    use std::io::{Seek, SeekFrom};
-    let mut file = File::open(path).map_err(io(path))?;
-    let len = file.metadata().map_err(io(path))?.len();
-    if len > limit {
-        file.seek(SeekFrom::Start(len - limit)).map_err(io(path))?;
-    }
-    // Capacity is only a hint; a length that does not fit `usize` reads into a
-    // growing buffer instead.
-    let mut buf = Vec::with_capacity(usize::try_from(limit.min(len)).unwrap_or(0));
-    file.read_to_end(&mut buf).map_err(io(path))?;
-    Ok(buf)
+fn read_head_with_meta(path: &Path, limit: usize) -> Result<FileSample> {
+    read_head_tail_with_meta(path, limit, 0)
+}
+
+/// Read both windows from the same file. A complete head needs no tail.
+fn read_head_tail_with_meta(
+    path: &Path,
+    head_limit: usize,
+    tail_limit: usize,
+) -> Result<FileSample> {
+    let (mut file, updated, size) = open_with_meta(path)?;
+    let head = read_bytes(&mut file, path, head_limit, size)?;
+    let tail = if tail_limit > 0 && size > head_limit as u64 {
+        file.seek(SeekFrom::Start(size.saturating_sub(tail_limit as u64)))
+            .map_err(|e| io(path)(e))?;
+        Some(read_bytes(&mut file, path, tail_limit, size)?)
+    } else {
+        None
+    };
+    Ok(FileSample {
+        head,
+        tail,
+        updated,
+        size,
+    })
+}
+
+/// Codex embeds base instructions in its first line, so a fixed head can
+/// truncate the header. Bound only pathological lines.
+fn read_first_line_with_meta(path: &Path, cap: usize) -> Result<FileSample> {
+    let (file, updated, size) = open_with_meta(path)?;
+    let mut head = Vec::new();
+    BufReader::new(file.take(cap as u64))
+        .read_until(b'\n', &mut head)
+        .map_err(|e| io(path)(e))?;
+    Ok(FileSample {
+        head,
+        tail: None,
+        updated,
+        size,
+    })
 }
 
 /// Complete JSON values from a possibly truncated head buffer.
@@ -240,28 +269,33 @@ pub(crate) fn head_records(bytes: &[u8]) -> impl Iterator<Item = serde_json::Val
 
 /// Every record of a whole JSONL file, in order.
 ///
-/// A line that will not parse is yielded as `Err(line)` so an adapter can turn
-/// it into [`crate::model::Block::Unknown`] instead of losing it.
+/// Keep malformed lines as strings so adapters can render unknown records.
 pub(crate) fn read_records(path: &Path) -> Result<Vec<serde_json::Value>> {
-    use std::io::BufRead;
-    let file = File::open(path).map_err(io(path))?;
+    let file = File::open(path).map_err(|e| io(path)(e))?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
     let mut out = Vec::new();
-    for line in std::io::BufReader::new(file).lines() {
-        let line = line.map_err(io(path))?;
-        if line.trim().is_empty() {
-            continue;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(|e| io(path)(e))? == 0 {
+            break;
         }
-        match serde_json::from_str(&line) {
-            Ok(value) => out.push(value),
-            Err(_) => out.push(serde_json::Value::String(line)),
+        let raw = line
+            .strip_suffix('\n')
+            .map_or(line.as_str(), |s| s.strip_suffix('\r').unwrap_or(s));
+        if !raw.trim().is_empty() {
+            out.push(
+                serde_json::from_str(raw)
+                    .unwrap_or_else(|_| serde_json::Value::String(raw.to_owned())),
+            );
         }
     }
     Ok(out)
 }
 
 pub(crate) fn mtime(path: &Path) -> Result<(OffsetDateTime, u64)> {
-    let meta = std::fs::metadata(path).map_err(io(path))?;
-    let modified = meta.modified().map_err(io(path))?;
+    let meta = std::fs::metadata(path).map_err(|e| io(path)(e))?;
+    let modified = meta.modified().map_err(|e| io(path)(e))?;
     Ok((OffsetDateTime::from(modified), meta.len()))
 }
 
@@ -293,7 +327,13 @@ pub(crate) fn from_epoch_guess(v: i64) -> Option<OffsetDateTime> {
 
 /// Non-empty, whitespace-collapsed, single-line string field.
 pub(crate) fn clean_title(raw: &str) -> Option<String> {
-    let one_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut one_line = String::with_capacity(raw.len());
+    for word in raw.split_whitespace() {
+        if !one_line.is_empty() {
+            one_line.push(' ');
+        }
+        one_line.push_str(word);
+    }
     (!one_line.is_empty()).then_some(one_line)
 }
 
@@ -327,6 +367,54 @@ pub(crate) fn row_locator(id: SourceId, locator: &Locator) -> Result<(&Path, &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_heads_skip_the_tail_and_limit_capacity() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path();
+        std::fs::write(path, b"abc").unwrap();
+        for limit in [3, 65_536] {
+            let sample = read_head_tail_with_meta(path, limit, 2).unwrap();
+            assert_eq!(sample.head, b"abc");
+            assert_eq!(sample.head.capacity(), 3);
+            assert!(sample.tail.is_none());
+            assert_eq!((sample.updated, sample.size), mtime(path).unwrap());
+        }
+    }
+
+    #[test]
+    fn bounded_windows_and_first_line_share_file_metadata() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path();
+        std::fs::write(path, b"abc\ndefgh").unwrap();
+        let sample = read_head_tail_with_meta(path, 2, 3).unwrap();
+        assert_eq!(sample.head, b"ab");
+        assert_eq!(sample.tail.unwrap(), b"fgh");
+        assert_eq!((sample.updated, sample.size), mtime(path).unwrap());
+        let first = read_first_line_with_meta(path, 10).unwrap();
+        assert_eq!(first.head, b"abc\n");
+        assert_eq!(first.size, 9);
+        assert_eq!(read_first_line_with_meta(path, 2).unwrap().head, b"ab");
+    }
+
+    #[test]
+    fn records_preserve_malformed_text_and_strip_only_line_endings() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"1\r\n \t\n bad \r\n{}\nlast\r").unwrap();
+        assert_eq!(
+            serde_json::Value::Array(read_records(file.path()).unwrap()),
+            serde_json::json!([1, " bad ", {}, "last\r"])
+        );
+    }
+
+    #[test]
+    fn titles_collapse_unicode_whitespace() {
+        assert_eq!(clean_title(" \t\n"), None);
+        assert_eq!(
+            clean_title("  one\n\ttwo\u{2003}three ").as_deref(),
+            Some("one two three")
+        );
+    }
 
     #[test]
     fn epoch_units_are_distinguished_by_magnitude() {

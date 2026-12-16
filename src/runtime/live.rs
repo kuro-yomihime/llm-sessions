@@ -116,6 +116,24 @@ impl Fleet {
     /// The proc tree is a parameter, so a fixture can drive fleet
     /// attribution end to end in tests.
     pub fn refresh_from(&mut self, proc: &Proc) {
+        // Unknown process inventory cannot support a live claim; fall back
+        // to recency rather than treating an unreadable tree as process facts.
+        // The fleet remembers it was blind, for callers that must not act on
+        // "nobody holds this session" without proof.
+        let pids = proc.pids();
+        let blind = pids.is_err();
+        let agents: Vec<_> = pids
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|pid| agent_of(proc, pid).map(|agent| (pid, agent)))
+            .collect();
+        if agents.is_empty() {
+            self.processes.clear();
+            self.previous.clear();
+            self.sampled_at = Some(Instant::now());
+            self.blind = blind;
+            return;
+        }
         let panes = tmux::panes();
         let pane_by_pid: HashMap<u32, &Pane> = panes.iter().map(|p| (p.pid, p)).collect();
 
@@ -129,16 +147,7 @@ impl Fleet {
             .filter(|socket| socket.state == TcpSocket::LISTEN)
             .map(|socket| socket.local_port)
             .collect();
-        // Unknown process inventory cannot support a live claim; fall back
-        // to recency rather than treating an unreadable tree as process facts.
-        // The fleet remembers it was blind, for callers that must not act on
-        // "nobody holds this session" without proof.
-        let pids = proc.pids();
-        let blind = pids.is_err();
-        for pid in pids.unwrap_or_default() {
-            let Some(agent) = agent_of(proc, pid) else {
-                continue;
-            };
+        for (pid, agent) in agents {
             let descriptors = match proc.descriptors(pid) {
                 Ok(descriptors) => Some(descriptors),
                 // It exited since the listing: nothing to hold anything.
@@ -247,41 +256,57 @@ impl Fleet {
     /// and each session at most one process, so two agents in one worktree
     /// cannot both point at the same row.
     pub fn attribute(&self, sessions: &mut [SessionSummary], now: time::OffsetDateTime) {
-        let mut by_path: HashMap<PathBuf, usize> = HashMap::new();
-        for (index, session) in sessions.iter().enumerate() {
-            if let crate::model::Locator::File { path } = &session.locator {
-                by_path.insert(path.clone(), index);
-            }
+        for session in &mut *sessions {
+            session.live_owner = None;
+            session.liveness = if age(session.updated, now) <= RECENT_WINDOW {
+                Liveness::Recent
+            } else {
+                Liveness::Stale
+            };
+        }
+        if self.processes.is_empty() {
+            return;
         }
 
         let mut claimed_session: HashSet<usize> = HashSet::new();
         let mut claimed_pid: HashSet<u32> = HashSet::new();
 
-        // Tier 1: exact, so it runs first and wins every contest.
-        for process in &self.processes {
-            for open in &process.open_sessions {
-                if let Some(&index) = by_path.get(open)
-                    && (process.agent == SourceId::Agy) == (sessions[index].source == SourceId::Agy)
-                    && claimed_session.insert(index)
-                {
-                    sessions[index].liveness = Liveness::Live { pid: process.pid };
-                    // Only OMP is measured to keep its transcript open, and
-                    // only a tmux pane can receive a delivered message, so
-                    // an owner is stated in exactly that combination. Every
-                    // other live row stays live without one.
-                    if sessions[index].source == SourceId::Omp
-                        && let Some(pane) = &process.pane
+        // Tier 1: retain only exact claims before mutating the borrowed rows.
+        let mut exact = Vec::new();
+        if self.processes.iter().any(|p| !p.open_sessions.is_empty()) {
+            let mut by_path: HashMap<&Path, usize> = HashMap::new();
+            for (index, session) in sessions.iter().enumerate() {
+                if let crate::model::Locator::File { path } = &session.locator {
+                    by_path.insert(path, index);
+                }
+            }
+            for process in &self.processes {
+                for open in &process.open_sessions {
+                    if let Some(&index) = by_path.get(open.as_path())
+                        && (process.agent == SourceId::Agy)
+                            == (sessions[index].source == SourceId::Agy)
+                        && claimed_session.insert(index)
                     {
-                        sessions[index].live_owner = Some(LiveOwner {
-                            pid: process.pid,
-                            pane: pane.clone(),
-                        });
-                    }
-                    claimed_pid.insert(process.pid);
-                    if process.agent != SourceId::Agy {
-                        break;
+                        exact.push((index, process));
+                        claimed_pid.insert(process.pid);
+                        if process.agent != SourceId::Agy {
+                            break;
+                        }
                     }
                 }
+            }
+        }
+        for (index, process) in exact {
+            sessions[index].liveness = Liveness::Live { pid: process.pid };
+            // Only OMP is measured to keep its transcript open, and only
+            // a tmux pane can receive a delivered message.
+            if sessions[index].source == SourceId::Omp
+                && let Some(pane) = &process.pane
+            {
+                sessions[index].live_owner = Some(LiveOwner {
+                    pid: process.pid,
+                    pane: pane.clone(),
+                });
             }
         }
 
@@ -289,24 +314,29 @@ impl Fleet {
         // conversation too — that is what spawned the child. Without this the
         // only attached row would be a nested one, so `--live` and the fleet
         // view would show nothing for an instance that is plainly working.
-        let by_id: HashMap<(SourceId, String), usize> = sessions
+        if claimed_session
             .iter()
-            .enumerate()
-            .map(|(index, session)| ((session.source, session.id.clone()), index))
-            .collect();
-        let inherited: Vec<(usize, u32)> = sessions
-            .iter()
-            .filter(|session| session.subagent)
-            .filter_map(|child| {
-                let pid = child.liveness.pid()?;
-                let parent = child.parent.as_ref()?;
-                let &index = by_id.get(&(child.source, parent.clone()))?;
-                (!claimed_session.contains(&index)).then_some((index, pid))
-            })
-            .collect();
-        for (index, pid) in inherited {
-            if claimed_session.insert(index) {
-                sessions[index].liveness = Liveness::Live { pid };
+            .any(|&i| sessions[i].subagent && sessions[i].parent.is_some())
+        {
+            let by_id: HashMap<(SourceId, &str), usize> = sessions
+                .iter()
+                .enumerate()
+                .map(|(index, session)| ((session.source, session.id.as_str()), index))
+                .collect();
+            let inherited: Vec<(usize, u32)> = sessions
+                .iter()
+                .filter(|session| session.subagent)
+                .filter_map(|child| {
+                    let pid = child.liveness.pid()?;
+                    let parent = child.parent.as_ref()?;
+                    let &index = by_id.get(&(child.source, parent.as_str()))?;
+                    (!claimed_session.contains(&index)).then_some((index, pid))
+                })
+                .collect();
+            for (index, pid) in inherited {
+                if claimed_session.insert(index) {
+                    sessions[index].liveness = Liveness::Live { pid };
+                }
             }
         }
 
@@ -323,8 +353,7 @@ impl Fleet {
             let Some(cwd) = process.cwd.as_deref() else {
                 continue;
             };
-            let exact = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-            let rolled = resolver.resolve(cwd);
+            let (exact, rolled) = resolver.resolve_with_cwd(cwd);
             let best = sessions
                 .iter()
                 .enumerate()
@@ -332,8 +361,8 @@ impl Fleet {
                     !claimed_session.contains(index)
                         && session.source == process.agent
                         && age(session.updated, now) <= TIER2_MAX_AGE
-                        && (session.workspace.as_deref() == Some(rolled.as_path())
-                            || session.recorded_cwd.as_deref() == Some(exact.as_path()))
+                        && (session.workspace.as_deref() == Some(rolled)
+                            || session.recorded_cwd.as_deref() == Some(exact))
                 })
                 .max_by_key(|(_, session)| session.updated)
                 .map(|(index, _)| index);
@@ -342,17 +371,6 @@ impl Fleet {
                 claimed_pid.insert(process.pid);
                 sessions[index].liveness = Liveness::Probably { pid: process.pid };
             }
-        }
-
-        for (index, session) in sessions.iter_mut().enumerate() {
-            if claimed_session.contains(&index) {
-                continue;
-            }
-            session.liveness = if age(session.updated, now) <= RECENT_WINDOW {
-                Liveness::Recent
-            } else {
-                Liveness::Stale
-            };
         }
     }
 }
@@ -764,6 +782,33 @@ mod tests {
         let fleet = fleet_of(vec![process(3, SourceId::Omp, "/w", &[])]);
         fleet.attribute(&mut sessions, now());
         assert_eq!(sessions[0].liveness, Liveness::Stale);
+    }
+
+    #[test]
+    fn empty_refresh_clears_previous_ownership_and_inherited_liveness() {
+        let mut sessions = vec![
+            session(SourceId::Omp, "parent", "/w", "/s/p.jsonl", 1),
+            session(SourceId::Omp, "child", "/w", "/s/c.jsonl", 999_900),
+        ];
+        sessions[1].subagent = true;
+        sessions[1].parent = Some("parent".into());
+        let mut agent = process(42, SourceId::Omp, "/w", &["/s/c.jsonl"]);
+        agent.pane = Some(pane_of(42));
+        let mut fleet = fleet_of(vec![agent]);
+        fleet.attribute(&mut sessions, now());
+        assert!(sessions[1].live_owner.is_some());
+        assert!(sessions[0].liveness.is_running());
+        let tmp = tempfile::tempdir().unwrap();
+        fleet.refresh_from(&Proc::at(tmp.path()));
+        assert!(fleet.owners_known(SourceId::Omp));
+        fleet.attribute(&mut sessions, now());
+        assert_eq!(sessions[0].liveness, Liveness::Stale);
+        assert_eq!(sessions[1].liveness, Liveness::Recent);
+        assert!(sessions[1].live_owner.is_none());
+
+        fleet.refresh_from(&Proc::at(tmp.path().join("unreadable")));
+        assert!(fleet.is_empty());
+        assert!(!fleet.owners_known(SourceId::Omp));
     }
 
     #[test]

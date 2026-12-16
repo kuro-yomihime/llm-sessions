@@ -15,8 +15,8 @@ use serde_json::Value;
 use crate::error::{Result, io};
 use crate::model::{Block, Locator, Role, SessionSummary, SourceId, Transcript, Turn, Usage};
 use crate::source::{
-    RemoteLayout, Source, clean_title, file_locator, from_unix_secs, head_records, mtime,
-    push_unknown, read_head, read_records, str_field,
+    RemoteLayout, Source, clean_title, file_locator, from_unix_secs, head_records, push_unknown,
+    read_head_with_meta, read_records, str_field,
 };
 
 const HEAD_BYTES: usize = 8 * 1024;
@@ -134,11 +134,10 @@ fn read_summary(
     path: &Path,
     projects: &HashMap<String, PathBuf>,
 ) -> Result<Option<SessionSummary>> {
-    let head = read_head(path, HEAD_BYTES)?;
-    let Some(header) = head_records(&head).find(is_header) else {
+    let sample = read_head_with_meta(path, HEAD_BYTES)?;
+    let Some(header) = head_records(&sample.head).find(is_header) else {
         return Ok(None);
     };
-    let (updated, size) = mtime(path)?;
     let id = str_field(&header, "id").unwrap_or_else(|| stem(path));
     let recorded_cwd = str_field(&header, "working_dir")
         .map(PathBuf::from)
@@ -152,11 +151,11 @@ fn read_summary(
             .and_then(|created| created.parse::<i64>().ok())
             .and_then(from_unix_secs),
         usage: usage(&header),
-        size_bytes: Some(size),
+        size_bytes: Some(sample.size),
         ..SessionSummary::new(
             id,
             SourceId::Goose,
-            updated,
+            sample.updated,
             Locator::File {
                 path: path.to_path_buf(),
             },

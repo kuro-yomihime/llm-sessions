@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::error::{Result, io};
 use crate::model::{Block, Locator, Role, SessionSummary, SourceId, Transcript, Turn};
 use crate::source::{
-    RemoteLayout, Source, file_locator, mtime, parse_rfc3339, push_unknown, read_head,
+    RemoteLayout, Source, file_locator, parse_rfc3339, push_unknown, read_head_with_meta,
 };
 
 const HEAD_BYTES: usize = 64 * 1024;
@@ -98,20 +98,26 @@ impl Source for Gemini {
 }
 
 fn read_summary(path: &Path) -> Result<Option<SessionSummary>> {
-    let head = read_head(path, HEAD_BYTES)?;
-    let (updated_mtime, size) = mtime(path)?;
-    let id = head_string_field(&head, "sessionId").unwrap_or_else(|| stem(path));
-    let created = head_string_field(&head, "startTime")
+    let sample = read_head_with_meta(path, HEAD_BYTES)?;
+
+    let metadata_end = sample
+        .head
+        .windows(b"\"messages\"".len())
+        .position(|window| window == b"\"messages\"")
+        .unwrap_or(sample.head.len());
+    let metadata = &sample.head[..metadata_end];
+    let id = head_string_field(metadata, br#""sessionId""#).unwrap_or_else(|| stem(path));
+    let created = head_string_field(metadata, br#""startTime""#)
         .as_deref()
         .and_then(parse_rfc3339);
-    let updated = head_string_field(&head, "lastUpdated")
+    let updated = head_string_field(metadata, br#""lastUpdated""#)
         .as_deref()
         .and_then(parse_rfc3339)
-        .unwrap_or(updated_mtime);
+        .unwrap_or(sample.updated);
 
     Ok(Some(SessionSummary {
         created,
-        size_bytes: Some(size),
+        size_bytes: Some(sample.size),
         ..SessionSummary::new(
             id,
             SourceId::Gemini,
@@ -126,16 +132,10 @@ fn read_summary(path: &Path) -> Result<Option<SessionSummary>> {
 /// Pull one top-level scalar from the bounded header without deserializing the
 /// `messages` array.  Chat bodies can be megabytes, and list rows never need
 /// their text; the measured metadata fields precede that array.
-fn head_string_field(bytes: &[u8], field: &str) -> Option<String> {
-    let metadata_end = bytes
-        .windows(b"\"messages\"".len())
-        .position(|window| window == b"\"messages\"")
-        .unwrap_or(bytes.len());
-    let metadata = &bytes[..metadata_end];
-    let needle = format!("\"{field}\"");
+fn head_string_field(metadata: &[u8], needle: &[u8]) -> Option<String> {
     let start = metadata
         .windows(needle.len())
-        .position(|window| window == needle.as_bytes())?;
+        .position(|window| window == needle)?;
     let mut index = start + needle.len();
     skip_whitespace(metadata, &mut index);
     if metadata.get(index) != Some(&b':') {

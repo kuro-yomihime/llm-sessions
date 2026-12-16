@@ -18,7 +18,7 @@ use std::thread;
 use time::OffsetDateTime;
 
 use crate::catalog::workspace::Resolver;
-use crate::model::{SessionKey, SessionSummary, SourceId};
+use crate::model::{SessionKeyRef, SessionSummary, SourceId};
 use crate::runtime::live::Fleet;
 use crate::source::Source;
 use crate::storage::overlay::Overlay;
@@ -124,10 +124,13 @@ pub fn scan_with(
     if let Some(overlay) = overlay {
         match overlay.archived() {
             Ok(rows) => {
-                let archived: HashSet<(SourceId, String)> = rows.into_iter().collect();
+                let archived: HashSet<(SourceId, &str)> = rows
+                    .iter()
+                    .map(|(source, id)| (*source, id.as_str()))
+                    .collect();
                 for session in &mut sessions {
                     if session.is_local()
-                        && archived.contains(&(session.source, session.id.clone()))
+                        && archived.contains(&(session.source, session.id.as_str()))
                     {
                         session.archived = true;
                     }
@@ -175,26 +178,29 @@ pub fn scan_with(
     //
     // A child that names no parent was orphaned from nothing: its source
     // knows it for a subagent without saying whose, and it stays a child.
-    let present: HashSet<SessionKey> = sessions
+    let present: HashSet<SessionKeyRef<'_>> = sessions
         .iter()
         .filter(|session| !session.subagent && (session.origin_id.is_some() || session.is_local()))
-        .map(SessionSummary::identity)
+        .map(SessionSummary::key)
         .collect();
-    for session in &mut sessions {
+    let mut orphans = Vec::new();
+    for (index, session) in sessions.iter().enumerate() {
         let orphan = session.subagent
             && session.source != SourceId::OpenClaw
             && session.parent.as_ref().is_some_and(|id| {
                 session.origin_id.is_none() && !session.is_local()
-                    || !present.contains(&SessionKey {
-                        origin_id: session.origin_id.clone(),
-                        source: session.source,
-                        id: id.clone(),
+                    || !present.contains(&SessionKeyRef {
+                        id,
+                        ..session.key()
                     })
             });
         if orphan {
-            session.subagent = false;
-            session.parent = None;
+            orphans.push(index);
         }
+    }
+    for index in orphans {
+        sessions[index].subagent = false;
+        sessions[index].parent = None;
     }
 
     // Attribution needs canonical workspaces, so it runs after resolution.

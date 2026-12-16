@@ -5,7 +5,9 @@
 //! rows under its selected group, and [`tree`] arranges forks with folds.
 //! Shared CLI/TUI visibility rules live in [`crate::catalog::query`].
 
-use std::collections::HashSet;
+use std::borrow::{Borrow, Cow};
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 use time::OffsetDateTime;
@@ -180,6 +182,59 @@ pub fn owned_key(session: &SessionSummary) -> SessionKey {
     session.identity()
 }
 
+/// Borrowed lookup adapter for [`HashMap<SessionKey, _>`] and
+/// [`HashSet<SessionKey>`], allowing probes with [`SessionKeyRef`] without
+/// allocating an owned [`SessionKey`].
+pub(crate) trait SessionKeyLike {
+    fn as_key_ref(&self) -> SessionKeyRef<'_>;
+}
+
+impl PartialEq for dyn SessionKeyLike + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_key_ref() == other.as_key_ref()
+    }
+}
+
+impl Eq for dyn SessionKeyLike + '_ {}
+
+impl Hash for dyn SessionKeyLike + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_key_ref().hash(state);
+    }
+}
+
+impl SessionKeyLike for SessionKey {
+    fn as_key_ref(&self) -> SessionKeyRef<'_> {
+        SessionKeyRef {
+            origin_id: self.origin_id.as_deref(),
+            source: self.source,
+            id: self.id.as_str(),
+        }
+    }
+}
+
+impl SessionKeyLike for SessionKeyRef<'_> {
+    fn as_key_ref(&self) -> SessionKeyRef<'_> {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn SessionKeyLike + 'a> for SessionKey {
+    fn borrow(&self) -> &(dyn SessionKeyLike + 'a) {
+        self
+    }
+}
+
+/// Pre-index sessions by borrowed key for O(1) parent lookups in fleet mode.
+/// Preserves first-occurrence semantics to match linear `iter().find(...)`.
+pub(crate) fn session_index(sessions: &[SessionSummary]) -> HashMap<SessionKeyRef<'_>, usize> {
+    let mut index = HashMap::with_capacity(sessions.len());
+    for (i, session) in sessions.iter().enumerate() {
+        index.entry(session.key()).or_insert(i);
+    }
+    index
+}
+
 /// Sessions eligible for the current view.
 ///
 /// A subagent transcript is only ever a child row. If its parent is not
@@ -213,7 +268,11 @@ pub fn candidates<'a>(
 ///
 /// Bounded: a corrupt store could record a parent cycle, and a view must
 /// not hang on one.
-fn fleet_pid(session: &SessionSummary, sessions: &[SessionSummary]) -> Option<u32> {
+fn fleet_pid(
+    session: &SessionSummary,
+    sessions: &[SessionSummary],
+    by_key: Option<&HashMap<SessionKeyRef<'_>, usize>>,
+) -> Option<u32> {
     let mut current = session;
     for _ in 0..8 {
         if let Some(pid) = current.liveness.pid() {
@@ -232,7 +291,10 @@ fn fleet_pid(session: &SessionSummary, sessions: &[SessionSummary]) -> Option<u3
             source: current.source,
             id: parent,
         };
-        current = sessions.iter().find(|s| s.key() == parent_key)?;
+        current = match by_key {
+            Some(index) => &sessions[*index.get(&parent_key)?],
+            None => sessions.iter().find(|s| s.key() == parent_key)?,
+        };
     }
     None
 }
@@ -242,43 +304,65 @@ pub fn group_key(
     grouping: Grouping,
     sessions: &[SessionSummary],
 ) -> Option<String> {
-    // Canonical origins qualify groups; display labels are not identities.
-    let origin = session.origin_id.clone().unwrap_or_else(|| {
-        if session.is_local() {
-            "local".into()
-        } else {
-            format!("unknown:{:?}", session.routes)
-        }
-    });
+    group_key_with_index(session, grouping, sessions, None)
+}
+
+fn origin_of(session: &SessionSummary) -> Cow<'_, str> {
+    if let Some(origin) = session.origin_id.as_deref() {
+        Cow::Borrowed(origin)
+    } else if session.is_local() {
+        Cow::Borrowed("local")
+    } else {
+        Cow::Owned(format!("unknown:{:?}", session.routes))
+    }
+}
+
+pub(crate) fn group_key_with_index(
+    session: &SessionSummary,
+    grouping: Grouping,
+    sessions: &[SessionSummary],
+    by_key: Option<&HashMap<SessionKeyRef<'_>, usize>>,
+) -> Option<String> {
     match grouping {
         Grouping::Timeline => None,
         Grouping::Agent => Some(session.source.name().to_string()),
-        Grouping::Host => Some(origin),
+        // Canonical origins qualify groups; display labels are not identities.
+        Grouping::Host => Some(origin_of(session).into_owned()),
         // A repository plus its branch: the worktree rollup is right, but
         // it hides the only thing that distinguishes a stack of them.
-        Grouping::Branch => Some(format!(
-            "{origin}\u{1f}{}\u{1f}{}",
-            session
-                .workspace
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            session.branch.as_deref().unwrap_or("")
-        )),
+        Grouping::Branch => {
+            let origin = origin_of(session);
+            Some(format!(
+                "{origin}\u{1f}{}\u{1f}{}",
+                session
+                    .workspace
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                session.branch.as_deref().unwrap_or("")
+            ))
+        }
         // One bucket per attached process. A subagent belongs to the
         // process running its parent even though no fd points at it: the
         // whole point of the view is "what is this instance doing", and
         // that includes the children it already finished. A remote pid is
         // prefixed with its host, because two machines each have a pid 42.
-        Grouping::Fleet => Some(format!("{origin}:{}", fleet_pid(session, sessions)?)),
-        Grouping::Workspace => Some(format!(
-            "{origin}\u{1f}{}",
-            session
-                .workspace
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        )),
+        Grouping::Fleet => {
+            let pid = fleet_pid(session, sessions, by_key)?;
+            let origin = origin_of(session);
+            Some(format!("{origin}:{pid}"))
+        }
+        Grouping::Workspace => {
+            let origin = origin_of(session);
+            Some(format!(
+                "{origin}\u{1f}{}",
+                session
+                    .workspace
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ))
+        }
     }
 }
 
@@ -366,26 +450,31 @@ pub fn groups(
     filters: &Filters<'_>,
 ) -> Vec<Group> {
     let now = OffsetDateTime::now_utc();
+    let by_key = (grouping == Grouping::Fleet).then(|| session_index(sessions));
     let mut buckets: std::collections::BTreeMap<Option<String>, Group> =
         std::collections::BTreeMap::new();
     for (_, session) in candidates(sessions, filters) {
-        let key = group_key(session, grouping, sessions);
+        let key = group_key_with_index(session, grouping, sessions, by_key.as_ref());
         // Fleet mode is about processes; a session with none has no row.
         if grouping == Grouping::Fleet && key.is_none() {
             continue;
         }
-        let label = group_label(session, grouping, key.as_deref(), home, fleet);
-        let entry = buckets.entry(key.clone()).or_insert_with(|| Group {
-            label,
-            key,
-            count: 0,
-            running: 0,
-            agents: Vec::new(),
-            updated: OffsetDateTime::UNIX_EPOCH,
-            score: 0.0,
-            usage: None,
-            change: None,
-        });
+        let entry = if let Some(existing) = buckets.get_mut(&key) {
+            existing
+        } else {
+            let label = group_label(session, grouping, key.as_deref(), home, fleet);
+            buckets.entry(key.clone()).or_insert_with(|| Group {
+                label,
+                key,
+                count: 0,
+                running: 0,
+                agents: Vec::new(),
+                updated: OffsetDateTime::UNIX_EPOCH,
+                score: 0.0,
+                usage: None,
+                change: None,
+            })
+        };
         entry.count += 1;
         if session.liveness.is_running() {
             entry.running += 1;
@@ -427,10 +516,13 @@ pub fn members(
     filters: &Filters<'_>,
     selected: Option<&str>,
 ) -> Vec<usize> {
+    let by_key = (grouping == Grouping::Fleet).then(|| session_index(sessions));
     candidates(sessions, filters)
         .filter(|(_, s)| match (selected, grouping) {
             (_, Grouping::Timeline) | (None, _) => true,
-            (Some(key), _) => group_key(s, grouping, sessions).as_deref() == Some(key),
+            (Some(key), _) => {
+                group_key_with_index(s, grouping, sessions, by_key.as_ref()).as_deref() == Some(key)
+            }
         })
         .map(|(i, _)| i)
         .collect()
@@ -521,8 +613,9 @@ fn push_subtree(
         });
         return;
     };
-    // Only a parent can be folded, so only a parent pays for the key.
-    let folded = collapsed.contains(&owned_key(&sessions[index]));
+    // Only a parent can be folded, so only a parent probes the fold set,
+    // and borrowed lookup avoids allocating an owned key.
+    let folded = collapsed.contains(&sessions[index].key() as &dyn SessionKeyLike);
     out.push(Row {
         index,
         depth,
@@ -577,4 +670,136 @@ fn recency_weight(updated: OffsetDateTime, now: OffsetDateTime) -> f64 {
         return 1.0;
     }
     0.5f64.powf(days / SCORE_HALF_LIFE_DAYS)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::hash_map::DefaultHasher;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::catalog::query::Query;
+    use crate::model::{Liveness, Locator};
+
+    fn make_session(id: &str, origin_id: Option<&str>) -> SessionSummary {
+        let mut s = SessionSummary::new(
+            id.to_owned(),
+            SourceId::Omp,
+            OffsetDateTime::now_utc(),
+            Locator::File {
+                path: PathBuf::from("/nonexistent"),
+            },
+        );
+        s.origin_id = origin_id.map(str::to_owned);
+        s.workspace = Some(PathBuf::from("/w/repo"));
+        s
+    }
+
+    #[test]
+    fn session_key_like_borrowed_lookup_matches_owned_hash_and_eq() {
+        fn hash_of<T: Hash + ?Sized>(value: &T) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+        let keys = [
+            SessionKey {
+                origin_id: None,
+                source: SourceId::Omp,
+                id: "alpha".into(),
+            },
+            SessionKey {
+                origin_id: Some("origin-1".into()),
+                source: SourceId::Claude,
+                id: "beta".into(),
+            },
+        ];
+        let mut set: HashSet<SessionKey> = HashSet::new();
+        let mut map: HashMap<SessionKey, usize> = HashMap::new();
+        for (idx, key) in keys.iter().enumerate() {
+            let key_ref = key.as_key_ref();
+            let borrowed: &dyn SessionKeyLike = &key_ref;
+            assert_eq!(hash_of(key), hash_of(borrowed));
+            set.insert(key.clone());
+            map.insert(key.clone(), idx);
+        }
+        for (idx, key) in keys.iter().enumerate() {
+            let key_ref = key.as_key_ref();
+            assert!(set.contains(&key_ref as &dyn SessionKeyLike));
+            assert_eq!(map.get(&key_ref as &dyn SessionKeyLike), Some(&idx));
+        }
+        let missing = SessionKeyRef {
+            origin_id: Some("origin-2"),
+            source: SourceId::Claude,
+            id: "beta",
+        };
+        assert!(!set.contains(&missing as &dyn SessionKeyLike));
+        assert_eq!(map.get(&missing as &dyn SessionKeyLike), None);
+    }
+
+    #[test]
+    fn indexed_fleet_parent_resolution_handles_chains_origins_and_cycles() {
+        let mut root = make_session("root", Some("orig-a"));
+        root.liveness = Liveness::Live { pid: 777 };
+
+        let mut child = make_session("child", Some("orig-a"));
+        child.subagent = true;
+        child.parent = Some("root".into());
+
+        let mut grandchild = make_session("grandchild", Some("orig-a"));
+        grandchild.subagent = true;
+        grandchild.parent = Some("child".into());
+
+        // Same parent id on a different origin must NOT inherit orig-a's pid.
+        let mut foreign_child = make_session("foreign", Some("orig-b"));
+        foreign_child.subagent = true;
+        foreign_child.parent = Some("root".into());
+
+        // Parent cycle among subagents must terminate cleanly with None.
+        let mut cyc_a = make_session("cyc-a", Some("orig-a"));
+        cyc_a.subagent = true;
+        cyc_a.parent = Some("cyc-b".into());
+        let mut cyc_b = make_session("cyc-b", Some("orig-a"));
+        cyc_b.subagent = true;
+        cyc_b.parent = Some("cyc-a".into());
+
+        let sessions = vec![root, child, grandchild, foreign_child, cyc_a, cyc_b];
+        let index = session_index(&sessions);
+
+        for session in &sessions {
+            assert_eq!(
+                group_key_with_index(session, Grouping::Fleet, &sessions, Some(&index)),
+                group_key(session, Grouping::Fleet, &sessions),
+                "indexed fleet key must match linear scan for {}",
+                session.id
+            );
+        }
+        assert_eq!(
+            fleet_pid(&sessions[2], &sessions, Some(&index)),
+            Some(777),
+            "grandchild inherits live ancestor pid via O(1) index"
+        );
+        assert_eq!(fleet_pid(&sessions[3], &sessions, Some(&index)), None);
+        assert_eq!(fleet_pid(&sessions[4], &sessions, Some(&index)), None);
+
+        let query = Query::parse("");
+        let filters = Filters {
+            query: &query,
+            hits: None,
+            show_archived: false,
+            live_only: false,
+        };
+        let gs = groups(
+            &sessions,
+            Grouping::Fleet,
+            Path::new("/home/u"),
+            &Fleet::default(),
+            &filters,
+        );
+        assert_eq!(gs.len(), 1);
+        let ms = members(&sessions, Grouping::Fleet, &filters, gs[0].key.as_deref());
+        // `root` and direct `child` are eligible candidates (note `candidates`
+        // only promotes subagents whose direct parent is non-subagent eligible).
+        assert_eq!(ms, vec![0, 1]);
+    }
 }

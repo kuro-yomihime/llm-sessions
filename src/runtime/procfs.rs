@@ -197,7 +197,7 @@ impl TcpSocket {
 /// as `HEX_ADDR:HEX_PORT` with the address in host byte order per 32-bit
 /// word — so an IPv4 loopback address ends in `7F`.
 fn parse_tcp_row(line: &str) -> Option<TcpSocket> {
-    let fields: Vec<&str> = line.split_whitespace().collect();
+    let mut fields = line.split_whitespace();
     let endpoint = |field: &str| {
         let (address, port) = field.split_once(':')?;
         let loopback = match address.len() {
@@ -210,14 +210,14 @@ fn parse_tcp_row(line: &str) -> Option<TcpSocket> {
         };
         Some((loopback, u16::from_str_radix(port, 16).ok()?))
     };
-    let (_, local_port) = endpoint(fields.get(1)?)?;
-    let (remote_loopback, remote_port) = endpoint(fields.get(2)?)?;
+    let (_, local_port) = endpoint(fields.nth(1)?)?;
+    let (remote_loopback, remote_port) = endpoint(fields.next()?)?;
     Some(TcpSocket {
         local_port,
         remote_port,
         remote_loopback,
-        state: u8::from_str_radix(fields.get(3)?, 16).ok()?,
-        inode: fields.get(9)?.parse().ok()?,
+        state: u8::from_str_radix(fields.next()?, 16).ok()?,
+        inode: fields.nth(5)?.parse().ok()?,
     })
 }
 
@@ -278,6 +278,16 @@ mod tests {
 
         fs::write(&stat, format!("{prefix} {} 1\n", u64::MAX)).unwrap();
         assert!(proc.stat(17).is_none());
+    }
+
+    #[test]
+    fn tcp_inode_stays_in_column_ten_with_trailing_fields() {
+        let short = "  0: 0100007F:1F90   0100007F:0050 01 0 0 0 1000 0";
+        assert!(parse_tcp_row(short).is_none());
+        let row = parse_tcp_row(&format!("{short} 12345 6 7")).unwrap();
+        assert_eq!(row.inode, 12345);
+        assert_eq!(row.local_port, 8080);
+        assert_eq!(row.remote_port, 80);
     }
 
     #[test]

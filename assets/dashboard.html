@@ -19,11 +19,12 @@
   --bg: #0c0f0e;
   --panel: #121615;
   --raise: #181d1c;
+  --hover: #1d2321;
   --line: #222927;
-  --line-strong: #2f3835;
-  --fg: #dbe3df;
-  --fg-dim: #a4b0ab;
-  --muted: #7f8c87;
+  --line-strong: #313b38;
+  --fg: #dde5e1;
+  --fg-dim: #a6b2ad;
+  --muted: #84928c;
   --running: #5fd38d;
   --waiting: #f0b429;
   --failed: #f26b5e;
@@ -38,48 +39,112 @@
   --sans: "Plex Cond", "JetBrainsMono Nerd Font Propo", system-ui, sans-serif;
   --mono: "JBM", "JetBrainsMono Nerd Font Mono", ui-monospace, monospace;
   --ease: cubic-bezier(.16, 1, .3, 1);
+  --r-sm: 4px;
+  --r-md: 8px;
+  --r-pill: 999px;
 }
 * { box-sizing: border-box; }
 html { background: var(--bg); color: var(--fg); font: 15px/1.45 var(--sans); -webkit-font-smoothing: antialiased; }
 body { margin: 0; min-height: 100vh; }
 ::selection { background: #2f6b48; color: #f2fff7; }
 * { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
 button, input, select { font: inherit; color: inherit; }
 a { color: var(--fg); text-underline-offset: 3px; }
 .num, time, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: .86em; }
+kbd {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 18px; height: 18px; padding: 0 5px;
+  font: 11px/1 var(--mono); color: var(--fg-dim);
+  background: var(--bg); border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: 3px;
+}
 
 /* ---------- top bar ---------- */
 header.bar {
   position: sticky; top: 0; z-index: 5;
-  display: flex; align-items: center; gap: 20px;
-  height: 48px; padding: 0 24px;
-  background: color-mix(in srgb, var(--bg) 92%, transparent);
-  backdrop-filter: blur(8px);
+  display: flex; align-items: center; gap: 14px;
+  height: 52px; padding: 0 24px;
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
+  backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--line);
 }
-.wordmark { font-weight: 600; letter-spacing: -.01em; font-size: 17px; }
-.wordmark span { color: var(--muted); font-weight: 400; }
-.hostinfo { color: var(--fg-dim); }
-.conn { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--fg-dim); font-size: 13px; }
-.conn i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-.conn[data-state="live"] i { background: var(--running); box-shadow: 0 0 0 3px color-mix(in srgb, var(--running) 22%, transparent); }
+.brand { display: inline-flex; align-items: center; gap: 10px; min-width: 0; }
+.brand-mark {
+  width: 22px; height: 22px; flex: none; display: grid; place-items: center;
+  border-radius: 5px; background: color-mix(in srgb, var(--running) 12%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--running) 34%, var(--line));
+  color: var(--running);
+}
+.brand-mark svg { width: 14px; height: 14px; }
+.wordmark { font-weight: 600; letter-spacing: -.015em; font-size: 16.5px; white-space: nowrap; }
+.wordmark span { color: var(--muted); font-weight: 400; margin-left: 5px; }
+.hostinfo {
+  padding: 2px 9px; border-radius: var(--r-pill);
+  background: var(--panel); border: 1px solid var(--line);
+  color: var(--fg-dim); font-size: 12px; white-space: nowrap;
+}
+.hostinfo:empty { display: none; }
+.bar-right { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+.kbd-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 10px 4px 6px; border-radius: var(--r-pill);
+  background: var(--panel); border: 1px solid var(--line);
+  color: var(--fg-dim); font-size: 12.5px; cursor: pointer;
+  transition: border-color .15s var(--ease), background-color .15s var(--ease), color .15s var(--ease);
+}
+.kbd-chip:hover { border-color: var(--line-strong); background: var(--raise); color: var(--fg); }
+.conn {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 4px 11px; border-radius: var(--r-pill);
+  background: var(--panel); border: 1px solid var(--line);
+  color: var(--fg-dim); font-size: 12.5px; white-space: nowrap;
+  transition: border-color .2s var(--ease), background-color .2s var(--ease), color .2s var(--ease);
+}
+.conn i { position: relative; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
+.conn[data-state="live"] {
+  border-color: color-mix(in srgb, var(--running) 32%, var(--line));
+  background: color-mix(in srgb, var(--running) 8%, var(--panel));
+  color: var(--fg);
+}
+.conn[data-state="live"] i { background: var(--running); }
+.conn[data-state="live"] i::after {
+  content: ""; position: absolute; inset: -3px; border-radius: 50%;
+  border: 1.5px solid var(--running); opacity: 0;
+  animation: live-pulse 2.6s var(--ease) infinite;
+}
+@keyframes live-pulse {
+  0% { transform: scale(.75); opacity: .7; }
+  70% { transform: scale(1.85); opacity: 0; }
+  100% { transform: scale(1.85); opacity: 0; }
+}
+.conn[data-state="down"] {
+  border-color: color-mix(in srgb, var(--failed) 38%, var(--line));
+  background: color-mix(in srgb, var(--failed) 9%, var(--panel));
+  color: var(--failed);
+}
 .conn[data-state="down"] i { background: var(--failed); }
-.conn[data-state="down"] { color: var(--failed); }
+.retry-btn {
+  margin-left: 4px; padding: 1px 8px; border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--failed) 18%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--failed) 48%, transparent);
+  color: var(--fg); font-size: 12px; font-weight: 500; cursor: pointer;
+  transition: background-color .15s var(--ease), border-color .15s var(--ease);
+}
+.retry-btn:hover { background: color-mix(in srgb, var(--failed) 30%, var(--panel)); border-color: var(--failed); }
 
 /* ---------- layout ---------- */
 main {
   display: grid; gap: 28px 32px;
-  grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
+  grid-template-columns: minmax(0, 1.55fr) minmax(330px, 1fr);
   grid-template-areas: "now fleet" "table table";
-  padding: 28px 24px 64px; max-width: 1680px; margin: 0 auto;
+  padding: 26px 24px 64px; max-width: 1680px; margin: 0 auto;
 }
-#now { grid-area: now; }
-#fleet { grid-area: fleet; }
-#table { grid-area: table; }
+#now { grid-area: now; min-width: 0; }
+#fleet { grid-area: fleet; min-width: 0; }
+#table { grid-area: table; min-width: 0; }
 section > h2 {
-  display: flex; align-items: baseline; gap: 14px;
-  margin: 0 0 12px; font-size: 19px; font-weight: 600; letter-spacing: -.015em;
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px;
+  margin: 0 0 12px; font-size: 18px; font-weight: 600; letter-spacing: -.015em;
 }
 section > h2 small { font-size: 13px; font-weight: 400; color: var(--muted); letter-spacing: 0; }
 
@@ -92,132 +157,376 @@ section > h2 small { font-size: 13px; font-weight: 400; color: var(--muted); let
 .st[data-s="idle"]    { color: var(--idle); }
 .st[data-s="done"]    { color: var(--done); }
 
-.tally { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0 0 14px; font-size: 14px; }
-.tally .st { font-size: 14px; }
-.tally b { font-family: var(--mono); font-weight: 600; font-variant-numeric: tabular-nums; }
-.tally .zero { opacity: .45; }
+/* ---------- interactive tally pills ---------- */
+.tally { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 12px; }
+.tally-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 10px; border-radius: var(--r-pill);
+  background: var(--panel); border: 1px solid var(--line);
+  color: var(--fg-dim); font-size: 13px; cursor: pointer;
+  transition: background-color .15s var(--ease), border-color .15s var(--ease), opacity .15s var(--ease), color .15s var(--ease);
+}
+.tally-pill[data-s="running"] { --sc: var(--running); }
+.tally-pill[data-s="waiting"] { --sc: var(--waiting); }
+.tally-pill[data-s="failed"]  { --sc: var(--failed); }
+.tally-pill[data-s="idle"]    { --sc: var(--idle); }
+.tally-pill[data-s="done"]    { --sc: var(--done); }
+.tally-pill svg { width: 12px; height: 12px; color: var(--sc); flex: none; }
+.tally-pill b { font-family: var(--mono); font-weight: 600; font-size: 12.5px; font-variant-numeric: tabular-nums; color: var(--sc); }
+.tally-pill:hover { background: var(--raise); border-color: var(--line-strong); color: var(--fg); opacity: 1; }
+.tally-pill.zero { opacity: .52; }
+.tally-pill.zero:hover { opacity: .9; }
+.tally.has-filter .tally-pill:not([aria-pressed="true"]) { opacity: .56; }
+.tally.has-filter .tally-pill:not([aria-pressed="true"]):hover { opacity: .95; }
+.tally-pill[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--sc) 15%, var(--panel));
+  border-color: color-mix(in srgb, var(--sc) 55%, var(--line));
+  color: var(--fg); opacity: 1;
+}
+.tally-clear {
+  padding: 4px 9px; border-radius: var(--r-pill);
+  background: transparent; border: 1px solid var(--line);
+  color: var(--muted); font-size: 12px; cursor: pointer;
+  transition: border-color .15s var(--ease), color .15s var(--ease), background-color .15s var(--ease);
+}
+.tally-clear:hover { border-color: var(--line-strong); background: var(--raise); color: var(--fg); }
+
+/* ---------- agent dots ---------- */
+.adot {
+  display: inline-block; width: 7px; height: 7px; border-radius: 50%; flex: none;
+  background: var(--ac, var(--muted));
+}
+.agent-cell { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.agent-tag {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 0 6px; border-radius: 3px;
+  background: var(--raise); border: 1px solid var(--line);
+  color: var(--fg-dim); font-size: 12px; flex: none;
+}
 
 /* ---------- now board ---------- */
-.board { border-top: 1px solid var(--line); }
-.row {
-  display: grid; align-items: center; gap: 4px 16px;
-  grid-template-columns: 112px minmax(0, 1fr) auto;
-  width: 100%; padding: 11px 12px; text-align: left;
-  background: none; border: 0; border-bottom: 1px solid var(--line); cursor: pointer;
+.board {
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-md); overflow: hidden;
 }
-.row:hover { background: var(--raise); }
+.row {
+  display: grid; align-items: center; gap: 4px 14px;
+  grid-template-columns: 98px minmax(0, 1fr) auto;
+  width: 100%; padding: 11px 14px; text-align: left;
+  background: transparent; border: 0; border-bottom: 1px solid var(--line); cursor: pointer;
+  transition: background-color .15s var(--ease);
+}
+.row:last-child { border-bottom: 0; }
+.row:hover { background: var(--hover); }
+.row:focus-visible { outline-offset: -2px; }
 .row[data-s="waiting"] { background: color-mix(in srgb, var(--waiting) 7%, transparent); }
 .row[data-s="waiting"]:hover { background: color-mix(in srgb, var(--waiting) 12%, transparent); }
 .row[data-s="failed"] { background: color-mix(in srgb, var(--failed) 7%, transparent); }
-.row .title { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.row .meta { grid-column: 2; display: flex; gap: 14px; color: var(--muted); font-size: 13px; overflow: hidden; white-space: nowrap; }
-.row .meta > * { overflow: hidden; text-overflow: ellipsis; }
-.row .since { grid-row: 1 / span 2; grid-column: 3; text-align: right; color: var(--fg-dim); }
-.row .since small { display: block; color: var(--muted); font-family: var(--sans); font-size: 12px; }
+.row[data-s="failed"]:hover { background: color-mix(in srgb, var(--failed) 12%, transparent); }
 .row .st { grid-row: 1 / span 2; }
-.row[data-s="running"] { --sc: var(--running); } .row[data-s="waiting"] { --sc: var(--waiting); }
-.row[data-s="failed"] { --sc: var(--failed); } .row[data-s="idle"] { --sc: var(--idle); } .row[data-s="done"] { --sc: var(--done); }
+.row .title-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.row .title { font-weight: 500; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reason-pill {
+  display: inline-flex; align-items: center; flex: none; max-width: 24ch;
+  padding: 1px 7px; border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--waiting) 15%, var(--bg));
+  border: 1px solid color-mix(in srgb, var(--waiting) 38%, transparent);
+  color: var(--waiting); font-size: 11.5px; font-weight: 500; line-height: 1.35;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.row .meta {
+  grid-column: 2; display: flex; align-items: center; gap: 10px;
+  color: var(--muted); font-size: 12.5px; overflow: hidden; white-space: nowrap;
+}
+.row .meta > span { overflow: hidden; text-overflow: ellipsis; }
+.row .since { grid-row: 1 / span 2; grid-column: 3; text-align: right; color: var(--fg); }
+.row .since time { display: block; font-size: 13px; font-weight: 500; }
+.row .since small { display: block; color: var(--muted); font-family: var(--sans); font-size: 11.5px; }
+.row[data-s="running"] { --sc: var(--running); }
+.row[data-s="waiting"] { --sc: var(--waiting); }
+.row[data-s="failed"]  { --sc: var(--failed); }
+.row[data-s="idle"]    { --sc: var(--idle); }
+.row[data-s="done"]    { --sc: var(--done); }
 .row.changed { animation: sweep 1.8s var(--ease); }
-@keyframes sweep { from { background-color: color-mix(in srgb, var(--sc) 26%, transparent); } }
-@media (prefers-reduced-motion: reduce) { .row.changed { animation: none; } }
-.empty { padding: 28px 12px; color: var(--muted); border-bottom: 1px solid var(--line); }
+@keyframes sweep { from { background-color: color-mix(in srgb, var(--sc) 24%, transparent); } }
+.empty {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 24px 16px; color: var(--muted); font-size: 14px;
+}
 .empty strong { color: var(--fg-dim); font-weight: 500; }
 
 /* ---------- fleet ---------- */
-.stats { display: grid; grid-template-columns: repeat(4, auto); justify-content: space-between; gap: 8px 16px; margin: 0 0 22px; padding: 14px 0; border-block: 1px solid var(--line); }
-.stats dt { color: var(--muted); font-size: 12.5px; }
-.stats dd { margin: 0; font-family: var(--mono); font-size: 17px; font-variant-numeric: tabular-nums; }
-.fleet-block { margin-bottom: 24px; }
-.fleet-block h3 { margin: 0 0 10px; font-size: 14px; font-weight: 600; color: var(--fg-dim); display: flex; justify-content: space-between; }
-.fleet-block h3 span { font-weight: 400; color: var(--muted); }
+.stats {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px; margin: 0 0 22px;
+}
+.stat {
+  padding: 10px 12px; border-radius: var(--r-md);
+  background: var(--panel); border: 1px solid var(--line);
+  transition: border-color .15s var(--ease);
+}
+.stat:hover { border-color: var(--line-strong); }
+.stats dt { color: var(--muted); font-size: 12px; margin-bottom: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stats dd { margin: 0; font-family: var(--mono); font-size: 16.5px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--fg); }
+.fleet-block { margin-bottom: 22px; }
+.fleet-block:last-child { margin-bottom: 0; }
+.fleet-block h3 {
+  margin: 0 0 10px; font-size: 13.5px; font-weight: 600; color: var(--fg-dim);
+  display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+}
+.fleet-block h3 span { font-weight: 400; font-size: 12.5px; color: var(--muted); }
+.heat-card {
+  padding: 12px 12px 10px; border-radius: var(--r-md);
+  background: var(--panel); border: 1px solid var(--line);
+}
 .heat { display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, 1fr); gap: 3px; }
 .heat i { aspect-ratio: 1; border-radius: 2px; background: var(--heat-0); }
 .heat i[data-l="1"] { background: var(--heat-1); }
 .heat i[data-l="2"] { background: var(--heat-2); }
 .heat i[data-l="3"] { background: var(--heat-3); }
 .heat i[data-l="4"] { background: var(--heat-4); }
-.heat i.future { background: transparent; }
-.heat i[data-k]:hover { outline: 1px solid var(--fg-dim); outline-offset: 1px; }
-.heat span { align-self: center; padding-right: 4px; color: var(--muted); font-size: 10.5px; line-height: 1; opacity: .7; }
-.heat-legend { display: flex; justify-content: space-between; margin-top: 6px; color: var(--muted); font-size: 12px; }
+.heat i.future { background: transparent; pointer-events: none; }
+.heat i[data-k] { cursor: pointer; transition: outline-color .12s var(--ease); }
+.heat i[data-k]:hover, .heat i[data-k]:focus-visible { outline: 1.5px solid var(--fg); outline-offset: 1px; }
+.heat i[data-k].is-active { outline: 1.5px solid var(--waiting); outline-offset: 1px; }
+.heat span { align-self: center; padding-right: 4px; color: var(--muted); font-size: 10.5px; line-height: 1; opacity: .78; }
+.heat-legend {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px;
+  margin-top: 9px; color: var(--muted); font-size: 12px;
+}
+.heat-legend-meta { display: inline-flex; align-items: center; gap: 10px; }
+.heat-scale { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; }
+.heat-scale i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--heat-0); }
+.heat-scale i[data-l="1"] { background: var(--heat-1); }
+.heat-scale i[data-l="2"] { background: var(--heat-2); }
+.heat-scale i[data-l="3"] { background: var(--heat-3); }
+.heat-scale i[data-l="4"] { background: var(--heat-4); }
 .heat-wrap { position: relative; }
 .heat-tip {
-  position: absolute; z-index: 4; pointer-events: none; width: max-content; min-width: 190px; max-width: 280px;
-  padding: 8px 10px; background: var(--raise); border: 1px solid var(--line-strong); border-radius: 4px;
-  box-shadow: 0 10px 28px -10px rgba(0,0,0,.7); font-size: 13px;
+  position: absolute; z-index: 4; pointer-events: none; width: max-content; min-width: 196px; max-width: 280px;
+  padding: 9px 11px; background: var(--raise); border: 1px solid var(--line-strong); border-radius: 6px;
+  box-shadow: 0 12px 28px -10px rgba(0,0,0,.72); font-size: 12.5px;
 }
-.heat-tip b { display: block; font-weight: 600; }
-.heat-tip .sum { color: var(--fg-dim); }
-.heat-tip .grp { margin-top: 7px; color: var(--muted); font-size: 11.5px; }
-.heat-tip dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 14px; margin: 1px 0 0; }
+.heat-tip b { display: block; font-weight: 600; color: var(--fg); }
+.heat-tip .sum { color: var(--fg-dim); margin-top: 1px; }
+.heat-tip .grp { margin-top: 7px; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+.heat-tip dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 14px; margin: 2px 0 0; }
 .heat-tip dt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .heat-tip dd { margin: 0; text-align: right; color: var(--fg-dim); font-family: var(--mono); font-size: .86em; font-variant-numeric: tabular-nums; }
-.heat-tip .more { padding: 0; color: var(--muted); font-size: 12px; }
-.bars { display: grid; grid-template-columns: minmax(70px, auto) 1fr auto auto; gap: 6px 12px; align-items: center; font-size: 14px; }
-.bars .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bars .track { height: 6px; background: var(--heat-0); border-radius: 1px; overflow: hidden; }
-.bars .track i { display: block; height: 100%; background: var(--fg-dim); }
-.bars .num { color: var(--fg-dim); text-align: right; }
-.bars .num.cost { color: var(--muted); min-width: 6ch; }
-.bars button { all: unset; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bars button:hover { text-decoration: underline; text-underline-offset: 3px; }
-.bars button:focus-visible { outline: 2px solid var(--accent); }
+.heat-tip .more { padding: 0; color: var(--muted); font-size: 11.5px; }
+.heat-tip .hint { margin-top: 7px; padding-top: 6px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11.5px; }
 
-/* ---------- table ---------- */
-form.query { display: flex; gap: 8px; margin: 0 0 12px; }
+.bars { display: flex; flex-direction: column; gap: 3px; }
+.bar-row {
+  display: grid; grid-template-columns: minmax(86px, 118px) 1fr auto auto;
+  gap: 0 10px; align-items: center; width: 100%; padding: 5px 8px;
+  background: transparent; border: 1px solid transparent; border-radius: var(--r-sm);
+  text-align: left; font-size: 13.5px; cursor: pointer;
+  transition: background-color .15s var(--ease), border-color .15s var(--ease);
+}
+.bar-row:hover { background: var(--raise); border-color: var(--line); }
+.bar-row.is-active {
+  background: color-mix(in srgb, var(--running) 11%, var(--panel));
+  border-color: color-mix(in srgb, var(--running) 42%, var(--line));
+}
+.bar-row .name {
+  display: inline-flex; align-items: center; gap: 7px; min-width: 0;
+  color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.bar-row .name-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-row .track { height: 6px; background: var(--heat-0); border-radius: 2px; overflow: hidden; }
+.bar-row .track i {
+  display: block; height: 100%; border-radius: 2px;
+  background: color-mix(in srgb, var(--fg-dim) 74%, var(--panel));
+  transition: width .35s var(--ease), background-color .15s var(--ease);
+}
+.bar-row[data-lead="true"] .track i { background: color-mix(in srgb, var(--running) 72%, var(--fg-dim)); }
+.bar-row.is-active .track i { background: var(--running); }
+.bar-row .num { color: var(--fg-dim); text-align: right; }
+.bar-row .num.cost { color: var(--muted); min-width: 6ch; }
+.bar-empty { padding: 8px 0; color: var(--muted); font-size: 13px; }
+
+/* ---------- table & query controls ---------- */
+form.query { display: flex; gap: 8px; margin: 0 0 10px; }
 form.query input {
   flex: 1; min-width: 0; padding: 8px 12px;
   font-family: var(--mono); font-size: 13.5px;
-  background: var(--panel); border: 1px solid var(--line-strong); border-radius: 4px; caret-color: var(--accent);
+  background: var(--panel); border: 1px solid var(--line-strong); border-radius: var(--r-sm); caret-color: var(--accent);
+  transition: border-color .15s var(--ease), background-color .15s var(--ease);
 }
 form.query input::placeholder { color: var(--muted); }
-form.query input:focus { border-color: var(--accent); outline: none; }
+form.query input:focus { border-color: var(--accent); background: var(--bg); outline: none; }
 form.query select, form.query button {
-  padding: 8px 12px; background: var(--raise); border: 1px solid var(--line-strong); border-radius: 4px; cursor: pointer;
+  padding: 8px 12px; background: var(--raise); border: 1px solid var(--line-strong); border-radius: var(--r-sm); cursor: pointer;
+  transition: border-color .15s var(--ease), background-color .15s var(--ease);
 }
 form.query button { font-weight: 600; }
-form.query button:hover, form.query select:hover { border-color: var(--fg-dim); }
-.qerr { margin: -4px 0 12px; color: var(--failed); font-size: 13.5px; }
-.tablewrap { overflow-x: auto; }
+form.query button:hover, form.query select:hover { border-color: var(--fg-dim); background: var(--hover); }
+
+.presets {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 12px;
+}
+.chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 10px; border-radius: var(--r-pill);
+  background: var(--panel); border: 1px solid var(--line);
+  color: var(--fg-dim); font-size: 12.5px; cursor: pointer;
+  transition: background-color .15s var(--ease), border-color .15s var(--ease), color .15s var(--ease);
+}
+.chip:hover { background: var(--raise); border-color: var(--line-strong); color: var(--fg); }
+.chip[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--running) 14%, var(--panel));
+  border-color: color-mix(in srgb, var(--running) 48%, var(--line));
+  color: var(--fg);
+}
+.chip-clear {
+  color: var(--fg-dim); border-color: var(--line-strong);
+  background: var(--raise);
+}
+.chip-clear:hover { border-color: var(--failed); color: var(--fg); background: color-mix(in srgb, var(--failed) 12%, var(--raise)); }
+.chip-clear svg { width: 11px; height: 11px; }
+.kbd-legend {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 6px;
+  color: var(--muted); font-size: 12px;
+}
+.kbd-legend .sep { opacity: .45; }
+
+.qerr {
+  margin: 0 0 10px; padding: 8px 12px; border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--failed) 10%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--failed) 35%, var(--line));
+  color: var(--failed); font-size: 13px;
+}
+.qwarn {
+  margin: 0 0 10px; padding: 7px 12px; border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--waiting) 8%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--waiting) 32%, var(--line));
+  color: var(--waiting); font-size: 12.5px;
+}
+
+.tablewrap {
+  overflow: auto; max-height: min(72vh, 740px); padding: 8px 12px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-md);
+}
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
-th { text-align: left; font-weight: 500; color: var(--muted); font-size: 12.5px; padding: 8px 10px; border-bottom: 1px solid var(--line-strong); white-space: nowrap; }
-th[data-k] { cursor: pointer; user-select: none; }
+thead th {
+  position: sticky; top: 0; z-index: 2;
+  background: var(--panel);
+  text-align: left; font-weight: 500; color: var(--muted); font-size: 12.5px;
+  padding: 11px 10px 10px; white-space: nowrap;
+  box-shadow: inset 0 -1px 0 var(--line-strong);
+}
+th[data-k] { cursor: pointer; user-select: none; transition: color .15s var(--ease); }
 th[data-k]:hover { color: var(--fg); }
 th[aria-sort] { color: var(--fg); }
-th[aria-sort="descending"]::after { content: " ↓"; }
-th[aria-sort="ascending"]::after { content: " ↑"; }
+th[aria-sort="descending"]::after { content: " ↓"; color: var(--running); }
+th[aria-sort="ascending"]::after { content: " ↑"; color: var(--running); }
 th.r, td.r { text-align: right; }
-td { padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
-tbody tr { cursor: pointer; }
-tbody tr:hover { background: var(--raise); }
-td .t { max-width: 56ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+td { padding: 8px 11px; border-bottom: 1px solid var(--line); vertical-align: top; }
+tbody tr { cursor: pointer; transition: background-color .12s var(--ease); }
+tbody tr:last-child td { border-bottom: 0; }
+tbody tr:hover { background: var(--hover); }
+tbody tr.is-selected {
+  background: color-mix(in srgb, var(--running) 10%, var(--panel));
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--running) 58%, transparent);
+}
+tbody tr.is-selected:hover { background: color-mix(in srgb, var(--running) 14%, var(--panel)); }
+tbody tr:focus-visible { outline: none; box-shadow: inset 0 0 0 1.5px var(--accent); }
+tbody tr.skel-row { cursor: default; pointer-events: none; }
+tbody tr.skel-row:hover { background: transparent; }
+.skel {
+  display: inline-block; height: 12px; border-radius: 3px;
+  background: var(--raise); animation: skel-pulse 1.3s ease-in-out infinite;
+}
+.skel-sub { display: block; height: 10px; margin-top: 6px; width: 42%; opacity: .7; }
+@keyframes skel-pulse { 0%, 100% { opacity: .45; } 50% { opacity: .95; } }
+tbody tr.empty-row { cursor: default; }
+tbody tr.empty-row:hover { background: transparent; }
+.table-empty {
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+  padding: 36px 16px; text-align: center; color: var(--muted);
+}
+.table-empty strong { color: var(--fg-dim); font-weight: 500; }
+.btn-subtle {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 12px; border-radius: var(--r-sm);
+  background: var(--raise); border: 1px solid var(--line-strong);
+  color: var(--fg); font-size: 13px; font-weight: 500; cursor: pointer;
+  transition: border-color .15s var(--ease), background-color .15s var(--ease);
+}
+.btn-subtle:hover { border-color: var(--fg-dim); background: var(--hover); }
+td .t { max-width: 56ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
 td .w { color: var(--muted); font-size: 12.5px; max-width: 56ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 td.dim { color: var(--fg-dim); }
 td .none { color: var(--line-strong); }
 .more { padding: 12px 10px; color: var(--muted); font-size: 13px; }
 
 /* ---------- transcript drawer ---------- */
+.drawer-scrim {
+  position: fixed; inset: 0; z-index: 9;
+  background: rgba(4, 7, 6, .58); backdrop-filter: blur(2px);
+  opacity: 1; transition: opacity .24s var(--ease), visibility 0s;
+}
+.drawer-scrim[hidden] {
+  display: block; visibility: hidden; opacity: 0; pointer-events: none;
+  transition: opacity .2s var(--ease), visibility 0s .2s;
+}
 aside.drawer {
   position: fixed; inset: 0 0 0 auto; z-index: 10; width: min(780px, 100vw);
   display: flex; flex-direction: column;
   background: var(--panel); border-left: 1px solid var(--line-strong);
-  box-shadow: -24px 0 48px -12px rgba(0,0,0,.55);
-  transform: translateX(0); transition: transform .35s var(--ease), visibility 0s;
+  box-shadow: -24px 0 48px -12px rgba(0,0,0,.6);
+  transform: translateX(0); transition: transform .32s var(--ease), visibility 0s;
 }
-aside.drawer[hidden] { display: flex; visibility: hidden; transform: translateX(100%); transition: transform .3s var(--ease), visibility 0s .3s; }
+aside.drawer[hidden] { display: flex; visibility: hidden; transform: translateX(100%); transition: transform .26s var(--ease), visibility 0s .26s; }
 .dhead { padding: 16px 20px 14px; border-bottom: 1px solid var(--line); }
-.dhead .top { display: flex; gap: 12px; align-items: start; }
-.dhead h2 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -.015em; line-height: 1.3; flex: 1; }
-.iconbtn { flex: none; display: grid; place-items: center; width: 30px; height: 30px; background: none; border: 1px solid transparent; border-radius: 4px; cursor: pointer; color: var(--fg-dim); }
-.iconbtn:hover { border-color: var(--line-strong); color: var(--fg); }
+.dhead .top { display: flex; gap: 10px; align-items: start; }
+.dhead h2 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -.015em; line-height: 1.3; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.turn-badge {
+  flex: none; align-self: center;
+  padding: 2px 9px; border-radius: var(--r-pill);
+  background: var(--raise); border: 1px solid var(--line-strong);
+  color: var(--fg-dim); font-size: 12px; white-space: nowrap;
+}
+.iconbtn {
+  flex: none; display: grid; place-items: center; width: 30px; height: 30px;
+  background: none; border: 1px solid transparent; border-radius: var(--r-sm); cursor: pointer; color: var(--fg-dim);
+  transition: border-color .15s var(--ease), background-color .15s var(--ease), color .15s var(--ease);
+}
+.iconbtn:hover { border-color: var(--line-strong); background: var(--raise); color: var(--fg); }
 .iconbtn svg { width: 16px; height: 16px; }
-.dmeta { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 8px; color: var(--muted); font-size: 13px; }
+.dmeta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 9px; color: var(--muted); font-size: 12.5px; }
 .dmeta .mono { color: var(--fg-dim); }
-.dtools { display: flex; gap: 16px; margin-top: 12px; font-size: 13px; color: var(--fg-dim); }
+.copy-chip {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%;
+  padding: 2px 7px; border-radius: var(--r-sm);
+  background: var(--bg); border: 1px solid var(--line);
+  color: var(--fg-dim); font-family: var(--mono); font-size: 11.5px; cursor: pointer;
+  transition: border-color .15s var(--ease), color .15s var(--ease), background-color .15s var(--ease);
+}
+.copy-chip:hover { border-color: var(--line-strong); background: var(--raise); color: var(--fg); }
+.copy-chip.copied {
+  border-color: color-mix(in srgb, var(--running) 55%, var(--line));
+  background: color-mix(in srgb, var(--running) 12%, var(--bg));
+  color: var(--running);
+}
+.copy-chip svg { width: 12px; height: 12px; flex: none; opacity: .82; }
+.copy-chip .copy-val { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 34ch; }
+.dtools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin-top: 12px; font-size: 13px; color: var(--fg-dim); }
 .dtools label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
 .dtools input { accent-color: var(--accent); }
+.dtools-nav { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
+.toolbtn {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 9px; border-radius: var(--r-sm);
+  background: var(--raise); border: 1px solid var(--line);
+  color: var(--fg-dim); font-size: 12px; cursor: pointer;
+  transition: border-color .15s var(--ease), color .15s var(--ease), background-color .15s var(--ease);
+}
+.toolbtn:hover { border-color: var(--line-strong); background: var(--hover); color: var(--fg); }
+.toolbtn svg { width: 12px; height: 12px; }
 .dbody { flex: 1; overflow-y: auto; padding: 8px 20px 40px; overscroll-behavior: contain; }
 .turn { padding: 14px 0; border-bottom: 1px solid var(--line); }
+.turn:last-child { border-bottom: 0; }
 .turn-h { display: flex; gap: 12px; align-items: baseline; margin-bottom: 6px; font-size: 12.5px; color: var(--muted); }
 .turn-h b { font-weight: 600; color: var(--fg-dim); }
 .turn[data-role="user"] .turn-h b { color: var(--waiting); }
@@ -225,7 +534,7 @@ aside.drawer[hidden] { display: flex; visibility: hidden; transform: translateX(
 .md { overflow-wrap: anywhere; max-width: 75ch; }
 .md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
 .md + .md { margin-top: 10px; }
-.md p, .md ul, .md ol, .md pre, .md blockquote, .md .tbl { margin: 0 0 10px; }
+.md p, .md ul, .md ol, .md pre, .md blockquote, .md .tbl, .md .code-wrap { margin: 0 0 10px; }
 .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin: 16px 0 8px; font-weight: 600; line-height: 1.3; letter-spacing: -.01em; }
 .md h1 { font-size: 19px; } .md h2 { font-size: 17px; } .md h3 { font-size: 15.5px; } .md h4, .md h5, .md h6 { font-size: 14px; color: var(--fg-dim); }
 .md ul, .md ol { padding-left: 22px; } .md li > ul, .md li > ol, .md li > p { margin: 2px 0; }
@@ -233,6 +542,28 @@ aside.drawer[hidden] { display: flex; visibility: hidden; transform: translateX(
 .md code { font: 12.5px var(--mono); background: var(--raise); padding: 1px 4px; border-radius: 3px; }
 .md pre { padding: 10px 12px; overflow: auto; background: var(--bg); border-radius: 4px; }
 .md pre code { display: block; padding: 0; background: none; font: 12px/1.5 var(--mono); white-space: pre; }
+.code-wrap {
+  border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--bg);
+}
+.code-wrap pre { margin: 0; border-radius: 0; }
+.code-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 4px 8px 4px 12px; background: var(--raise); border-bottom: 1px solid var(--line);
+  font-family: var(--mono); font-size: 11px; color: var(--muted);
+}
+.code-copy {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 7px; border-radius: 3px;
+  background: var(--panel); border: 1px solid var(--line-strong);
+  color: var(--fg-dim); font: 11px/1.3 var(--sans); font-weight: 500; cursor: pointer;
+  transition: border-color .15s var(--ease), color .15s var(--ease), background-color .15s var(--ease);
+}
+.code-copy:hover { border-color: var(--fg-dim); color: var(--fg); background: var(--hover); }
+.code-copy.copied {
+  border-color: color-mix(in srgb, var(--running) 55%, var(--line));
+  color: var(--running); background: color-mix(in srgb, var(--running) 12%, var(--panel));
+}
+.code-copy svg { width: 11px; height: 11px; }
 .md blockquote { padding: 0 0 0 12px; border-left: 2px solid var(--line-strong); color: var(--fg-dim); }
 .md hr { border: 0; border-top: 1px solid var(--line-strong); margin: 14px 0; }
 .md a[href] { color: var(--idle); }
@@ -260,27 +591,50 @@ details.res pre { margin: 6px 0 8px; padding: 10px 12px; max-height: 360px; over
 .dstatus { padding: 32px 0; color: var(--muted); }
 .dstatus.err { color: var(--failed); }
 
+@media (prefers-reduced-motion: reduce) {
+  .row.changed, .conn[data-state="live"] i::after, .skel { animation: none; }
+  *, *::before, *::after { transition-duration: .01ms !important; }
+}
+
 @media (max-width: 960px) {
-  main { grid-template-columns: minmax(0, 1fr); grid-template-areas: "now" "fleet" "table"; padding: 20px 14px 48px; }
-  header.bar { padding: 0 14px; gap: 12px; }
-  .hostinfo { display: none; }
-  .row { grid-template-columns: 92px minmax(0, 1fr) auto; padding: 10px 6px; gap: 2px 10px; }
+  main { grid-template-columns: minmax(0, 1fr); grid-template-areas: "now" "fleet" "table"; padding: 18px 14px 48px; gap: 24px; }
+  header.bar { padding: 0 14px; gap: 10px; }
+  .hostinfo, .kbd-chip, .kbd-legend { display: none; }
+  .row { grid-template-columns: 88px minmax(0, 1fr) auto; padding: 10px 10px; gap: 3px 10px; }
   .hide-sm { display: none; }
-  .stats { grid-template-columns: repeat(2, auto); }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tablewrap { max-height: 75vh; }
 }
 </style>
 </head>
 <body>
 <header class="bar">
-  <div class="wordmark">llm-sessions <span>overview</span></div>
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2" y="2.5" width="12" height="11" rx="2"/>
+        <path d="M5 6.2l2 1.8-2 1.8M8.8 9.8h2.4"/>
+      </svg>
+    </span>
+    <div class="wordmark">llm-sessions<span>overview</span></div>
+  </div>
   <div class="hostinfo mono" id="hostinfo"></div>
-  <div class="conn" id="conn" data-state="connecting" role="status"><i></i><span>connecting</span></div>
+  <div class="bar-right">
+    <button type="button" class="kbd-chip" id="q-jump" title="Jump to session query (/)">
+      <kbd>/</kbd><span>Filter</span>
+    </button>
+    <div class="conn" id="conn" data-state="connecting" role="status">
+      <i aria-hidden="true"></i>
+      <span>connecting</span>
+      <button type="button" class="retry-btn" id="conn-retry" hidden>Retry now</button>
+    </div>
+  </div>
 </header>
 
 <main>
   <section id="now" aria-labelledby="now-h">
     <h2 id="now-h">Now <small id="now-sub">live sessions and anything written in the last hour</small></h2>
-    <div class="tally" id="tally"></div>
+    <div class="tally" id="tally" role="group" aria-label="Filter active sessions by status"></div>
     <div class="board" id="board"><div class="empty">Waiting for the first snapshot…</div></div>
   </section>
 
@@ -289,8 +643,17 @@ details.res pre { margin: 6px 0 8px; padding: 10px 12px; max-height: 360px; over
     <dl class="stats" id="stats"></dl>
     <div class="fleet-block">
       <h3>Sessions started per day <span id="heat-range"></span></h3>
-      <div class="heat-wrap"><div class="heat" id="heat"></div><div class="heat-tip" id="heat-tip" role="tooltip" hidden></div></div>
-      <div class="heat-legend"><span id="heat-from"></span><span id="heat-max"></span></div>
+      <div class="heat-card">
+        <div class="heat-wrap"><div class="heat" id="heat"></div><div class="heat-tip" id="heat-tip" role="tooltip" hidden></div></div>
+        <div class="heat-legend">
+          <div class="heat-legend-meta"><span id="heat-from"></span><span id="heat-max"></span></div>
+          <div class="heat-scale" aria-hidden="true">
+            <span>Less</span>
+            <i data-l="0"></i><i data-l="1"></i><i data-l="2"></i><i data-l="3"></i><i data-l="4"></i>
+            <span>More</span>
+          </div>
+        </div>
+      </div>
     </div>
     <div class="fleet-block">
       <h3>By agent <span>sessions · cost</span></h3>
@@ -314,7 +677,25 @@ details.res pre { margin: 6px 0 8px; padding: 10px 12px; max-height: 360px; over
       </select>
       <button type="submit">Run query</button>
     </form>
+    <div class="presets" id="presets" role="group" aria-label="Quick query presets">
+      <button type="button" class="chip" data-preset="live:yes" aria-pressed="false">Live</button>
+      <button type="button" class="chip" data-preset="after:24h" aria-pressed="false">24h</button>
+      <button type="button" class="chip" data-preset="after:7d" aria-pressed="false">7d</button>
+      <button type="button" class="chip" data-preset="cost:>1" aria-pressed="false">Cost &gt;$1</button>
+      <button type="button" class="chip chip-clear" id="q-clear" hidden>
+        <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg>
+        Clear
+      </button>
+      <span class="kbd-legend hide-sm" aria-hidden="true">
+        <kbd>j</kbd><kbd>k</kbd> select
+        <span class="sep">·</span>
+        <kbd>↵</kbd> open
+        <span class="sep">·</span>
+        <kbd>Esc</kbd> close
+      </span>
+    </div>
     <div class="qerr" id="qerr" hidden></div>
+    <div class="qwarn" id="qwarn" hidden></div>
     <div class="tablewrap">
       <table>
         <thead><tr>
@@ -333,18 +714,30 @@ details.res pre { margin: 6px 0 8px; padding: 10px 12px; max-height: 360px; over
   </section>
 </main>
 
+<div class="drawer-scrim" id="drawer-scrim" hidden></div>
 <aside class="drawer" id="drawer" hidden aria-labelledby="d-title">
   <div class="dhead">
     <div class="top">
       <h2 id="d-title"></h2>
-      <button class="iconbtn" id="d-close" aria-label="Close transcript">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg>
+      <span class="turn-badge num" id="d-turns" hidden></span>
+      <button type="button" class="iconbtn" id="d-close" aria-label="Close transcript">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg>
       </button>
     </div>
     <div class="dmeta" id="d-meta"></div>
     <div class="dtools">
       <label><input type="checkbox" id="d-think"> thinking</label>
       <label><input type="checkbox" id="d-tools" checked> tool calls</label>
+      <div class="dtools-nav">
+        <button type="button" class="toolbtn" id="d-top" title="Scroll to top">
+          <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9.5V2.5M3 5.2L6 2.2l3 3"/></svg>
+          Top
+        </button>
+        <button type="button" class="toolbtn" id="d-bottom" title="Scroll to bottom">
+          <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.5v7M3 6.8l3 3 3-3"/></svg>
+          Bottom
+        </button>
+      </div>
     </div>
   </div>
   <div class="dbody no-think" id="d-body"></div>
@@ -365,29 +758,71 @@ function h(tag, attrs, ...kids) {
   for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid instanceof Node ? kid : String(kid));
   return el;
 }
+function frag(items) {
+  const f = document.createDocumentFragment();
+  for (const item of items) if (item != null && item !== false) f.append(item);
+  return f;
+}
 
-// ---------- formatting ----------
+// ---------- formatting & icons ----------
 const STATUS_ORDER = { waiting: 0, failed: 1, running: 2, idle: 3, done: 4 };
 const ICON = {
-  running: '<svg viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.5" fill="currentColor"/></svg>',
-  waiting: '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M6 1.5l4.8 8.6H1.2z"/><path d="M6 5v2.2" stroke-linecap="round"/></svg>',
-  failed:  '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="1.5" y="1.5" width="9" height="9" rx="1.5"/><path d="M4.2 4.2l3.6 3.6M7.8 4.2l-3.6 3.6"/></svg>',
-  idle:    '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="6" cy="6" r="4"/></svg>',
-  done:    '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.3l2.6 2.6L10 3.3"/></svg>',
+  running: '<svg viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="4.2" fill="currentColor"/></svg>',
+  waiting: '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M6 1.5l4.8 8.6H1.2z"/><path d="M6 5v2.2" stroke-linecap="round"/></svg>',
+  failed:  '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9" rx="1.5"/><path d="M4.2 4.2l3.6 3.6M7.8 4.2l-3.6 3.6"/></svg>',
+  idle:    '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="6" cy="6" r="4"/></svg>',
+  done:    '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6.3l2.6 2.6L10 3.3"/></svg>',
 };
+const COPY_SVG = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="6.5" height="6.5" rx="1.2"/><path d="M8 4V2.7A1.2 1.2 0 0 0 6.8 1.5H2.7A1.2 1.2 0 0 0 1.5 2.7v4.1A1.2 1.2 0 0 0 2.7 8H4"/></svg>';
+const CHECK_SVG = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 6.3l2.5 2.5 5.1-5.4"/></svg>';
+
+const AGENT_COLORS = {
+  claude: "#e09f67",
+  codex: "#5fd38d",
+  omp: "#7fa9d6",
+  opencode: "#b298dc",
+  copilot: "#6cc7c2",
+  cursor: "#d9b85b",
+  gemini: "#7ab3f0",
+  goose: "#d988a1",
+  kilo: "#9ac96b",
+  agy: "#6cd4a8",
+  hermes: "#e39074",
+  openclaw: "#c99268",
+};
+function agentColor(name) {
+  const k = (name || "").toLowerCase();
+  if (AGENT_COLORS[k]) return AGENT_COLORS[k];
+  let hash = 0;
+  for (let i = 0; i < k.length; i++) hash = ((hash << 5) - hash + k.charCodeAt(i)) | 0;
+  return `hsl(${Math.abs(hash) % 360} 46% 66%)`;
+}
+function agentDot(name) {
+  return h("i", { class: "adot", style: `--ac:${agentColor(name)}`, "aria-hidden": "true" });
+}
+function prepRows(rows) {
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    r._ts = r.updated ? (Date.parse(r.updated) || 0) : 0;
+    r._createdTs = r.created ? (Date.parse(r.created) || r._ts) : r._ts;
+    r._statusTs = (r.status && r.status.statusSince) ? (Date.parse(r.status.statusSince) || 0) : 0;
+  }
+  return rows;
+}
 function statusOf(row) { return row.status && row.status.status || null; }
 function statusEl(s, reason) {
   if (!s) return h("span", { class: "none" }, "—");
   return h("span", { class: "st", "data-s": s }, h("span", { html: ICON[s] || ICON.idle, style: "display:contents" }), reason ? `${s} · ${reason}` : s);
 }
-function ago(iso, now = Date.now()) {
-  if (!iso) return "—";
-  const s = Math.max(0, (now - Date.parse(iso)) / 1000);
+function ago(iso, now = Date.now(), ts = null) {
+  const t = ts != null ? ts : (iso ? Date.parse(iso) : 0);
+  if (!t) return "—";
+  const s = Math.max(0, (now - t) / 1000);
   if (s < 45) return "now";
   if (s < 3600) return `${Math.round(s / 60)}m`;
   if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.round((s % 3600) / 60)}m`.replace(/ 0m$/, "");
   if (s < 86400 * 30) return `${Math.round(s / 86400)}d`;
-  return new Date(iso).toLocaleDateString(undefined, { year: "2-digit", month: "short", day: "numeric" });
+  return new Date(t).toLocaleDateString(undefined, { year: "2-digit", month: "short", day: "numeric" });
 }
 const absTime = (iso) => iso ? new Date(iso).toLocaleString() : "";
 function compact(n) {
@@ -412,6 +847,43 @@ const base = (p) => p ? p.replace(/\/+$/, "").split("/").pop() || p : "—";
 const short = (p) => p ? p.replace(/^\/home\/[^/]+/, "~") : "—";
 const rowKey = (r) => `${r.origin_id || ""}/${r.source}/${r.id}`;
 const none = () => h("span", { class: "none" }, "—");
+const reducedMotion = () => window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0";
+  document.body.append(ta);
+  ta.select();
+  document.execCommand("copy");
+  ta.remove();
+}
+function makeCopyButton(cls, labelEl, value, title) {
+  let timer = null;
+  const iconWrap = h("span", { html: COPY_SVG, style: "display:contents" });
+  const textEl = h("span", { class: "copy-val" }, labelEl);
+  const btn = h("button", { type: "button", class: cls, title: title || `Copy ${value}` }, iconWrap, textEl);
+  btn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    try {
+      await copyText(value);
+      clearTimeout(timer);
+      btn.classList.add("copied");
+      iconWrap.innerHTML = CHECK_SVG;
+      textEl.textContent = "Copied";
+      timer = setTimeout(() => {
+        btn.classList.remove("copied");
+        iconWrap.innerHTML = COPY_SVG;
+        textEl.textContent = labelEl;
+      }, 1500);
+    } catch { /* ignore clipboard denial */ }
+  });
+  return btn;
+}
 
 // Served by `llm-sessions serve --dashboard`; the API is this page's origin.
 // Open it once with #token=TOKEN: the token is kept in localStorage and the
@@ -437,65 +909,208 @@ async function api(path) {
 
 // ---------- connection indicator ----------
 function setConn(state, label) {
-  const c = $("conn"); c.dataset.state = state; c.querySelector("span").textContent = label;
+  const c = $("conn");
+  c.dataset.state = state;
+  c.querySelector("span").textContent = label;
+  $("conn-retry").hidden = !(state === "down" && !rejected);
 }
 
 // ---------- now board (WebSocket) ----------
 let lastStatus = null;        // key -> status of the previous snapshot; null before the first
 let watched = [];
-function renderNow() {
+let nowFilter = null;         // null or one of waiting|failed|running|idle|done
+function renderNow(isSnapshot = false) {
   const now = Date.now();
   const rows = watched.filter((r) => statusOf(r)).sort((a, b) =>
     (STATUS_ORDER[statusOf(a)] ?? 9) - (STATUS_ORDER[statusOf(b)] ?? 9) ||
-    Date.parse(b.updated) - Date.parse(a.updated));
+    b._ts - a._ts);
   const counts = { waiting: 0, failed: 0, running: 0, idle: 0, done: 0 };
   for (const r of rows) counts[statusOf(r)] = (counts[statusOf(r)] || 0) + 1;
-  $("tally").replaceChildren(...Object.entries(counts).map(([s, n]) =>
-    h("span", { class: n ? "" : "zero" }, h("span", { class: "st", "data-s": s }, h("span", { html: ICON[s], style: "display:contents" }), h("b", {}, n), s))));
+
+  const tally = $("tally");
+  tally.classList.toggle("has-filter", nowFilter != null);
+  const pills = Object.entries(counts).map(([s, n]) =>
+    h("button", {
+      type: "button",
+      class: "tally-pill" + (n ? "" : " zero"),
+      "data-s": s,
+      "aria-pressed": String(nowFilter === s),
+      title: nowFilter === s ? `Show all statuses` : `Filter Now board to ${s}`,
+      onclick: () => { nowFilter = nowFilter === s ? null : s; renderNow(false); },
+    }, h("span", { html: ICON[s], style: "display:contents" }), h("b", {}, n), s));
+  if (nowFilter) {
+    pills.push(h("button", {
+      type: "button", class: "tally-clear",
+      onclick: () => { nowFilter = null; renderNow(false); },
+    }, "Show all"));
+  }
+  tally.replaceChildren(frag(pills));
+
   document.title = counts.waiting ? `(${counts.waiting} waiting) llm-sessions` : "llm-sessions";
 
-  const next = new Map(rows.map((r) => [rowKey(r), statusOf(r)]));
+  const visible = nowFilter ? rows.filter((r) => statusOf(r) === nowFilter) : rows;
+  $("now-sub").textContent = nowFilter
+    ? `showing ${visible.length} ${nowFilter} · live sessions and anything written in the last hour`
+    : "live sessions and anything written in the last hour";
+
   const board = $("board");
   if (!rows.length) {
-    board.replaceChildren(h("div", { class: "empty" }, h("strong", {}, "Nothing running."), " No live session and nothing written in the last hour."));
+    board.replaceChildren(h("div", { class: "empty" },
+      h("span", {}, h("strong", {}, "Nothing running."), " No live session and nothing written in the last hour.")));
+  } else if (!visible.length) {
+    board.replaceChildren(h("div", { class: "empty" },
+      h("span", {}, h("strong", {}, `No ${nowFilter} sessions.`), ` ${rows.length} active session${rows.length === 1 ? "" : "s"} in other states.`),
+      h("button", { type: "button", class: "btn-subtle", onclick: () => { nowFilter = null; renderNow(false); } }, "Show all")));
   } else {
-    board.replaceChildren(...rows.map((r) => {
+    board.replaceChildren(frag(visible.map((r) => {
       const s = statusOf(r);
-      const changed = lastStatus && lastStatus.get(rowKey(r)) !== s;
+      const changed = isSnapshot && lastStatus && lastStatus.get(rowKey(r)) !== s;
       const pid = r.liveness && r.liveness.pid;
-      return h("button", { class: "row" + (changed ? " changed" : ""), "data-s": s, onclick: () => openTranscript(r) },
-        statusEl(s, r.status.waitingReason),
-        h("div", { class: "title", title: r.title || r.id }, r.title || r.id),
+      const reason = r.status && r.status.waitingReason;
+      return h("button", { type: "button", class: "row" + (changed ? " changed" : ""), "data-s": s, onclick: () => openTranscript(r) },
+        statusEl(s),
+        h("div", { class: "title-line" },
+          h("div", { class: "title", title: r.title || r.id }, r.title || r.id),
+          reason && h("span", { class: "reason-pill", title: `Waiting: ${reason}` }, reason)),
         h("div", { class: "meta" },
-          h("span", { title: r.workspace }, base(r.workspace)),
-          h("span", {}, r.source),
-          r.model && h("span", {}, r.model),
-          r.branch && h("span", { class: "hide-sm" }, r.branch),
+          h("span", { class: "agent-tag" }, agentDot(r.source), r.source),
+          r.workspace && h("span", { title: r.workspace }, base(r.workspace)),
+          r.model && h("span", { title: r.model }, r.model),
+          r.branch && h("span", { class: "hide-sm", title: r.branch }, r.branch),
           pid && h("span", { class: "mono hide-sm" }, "pid " + pid)),
-        h("div", { class: "since" }, h("time", { datetime: r.status.statusSince, title: absTime(r.status.statusSince) }, ago(r.status.statusSince, now)), h("small", {}, "in state")));
-    }));
+        h("div", { class: "since" },
+          h("time", { datetime: r.status.statusSince, title: absTime(r.status.statusSince) }, ago(r.status.statusSince, now, r._statusTs)),
+          h("small", {}, "in state")));
+    })));
   }
-  lastStatus = next;
+  if (isSnapshot) lastStatus = new Map(rows.map((r) => [rowKey(r), statusOf(r)]));
 }
 
-let backoff = 1000;
+let backoff = 1000, reconnectTimer = null, activeWs = null;
 function connectStream() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  if (activeWs) {
+    const old = activeWs;
+    activeWs = null;
+    try { old.close(); } catch { /* ignore */ }
+  }
   const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/v1/stream${token ? "?token=" + encodeURIComponent(token) : ""}`);
-  ws.onopen = () => { backoff = 1000; setConn("live", "stream live"); };
+  activeWs = ws;
+  ws.onopen = () => {
+    if (ws !== activeWs) return;
+    backoff = 1000;
+    setConn("live", "stream live");
+  };
   ws.onmessage = (e) => {
+    if (ws !== activeWs) return;
     const msg = JSON.parse(e.data);
     if (msg.type !== "snapshot") return;
-    watched = msg.sessions || [];
-    renderNow();
+    watched = prepRows(msg.sessions || []);
+    renderNow(true);
   };
   ws.onclose = () => {
-    if (rejected) return;
+    if (ws !== activeWs || rejected) return;
+    activeWs = null;
     setConn("down", `stream lost · retrying in ${Math.round(backoff / 1000)}s`);
-    setTimeout(connectStream, backoff);
+    reconnectTimer = setTimeout(connectStream, backoff);
     backoff = Math.min(backoff * 2, 30000);
   };
 }
-setInterval(() => watched.length && renderNow(), 30000); // keep "in state" ages fresh
+$("conn-retry").addEventListener("click", () => {
+  if (rejected) return;
+  backoff = 1000;
+  setConn("connecting", "reconnecting…");
+  connectStream();
+});
+setInterval(() => watched.length && renderNow(false), 30000); // keep "in state" ages fresh
+
+// ---------- query helpers ----------
+function quoteQueryVal(val) {
+  return /\s/.test(val) ? `"${val.replace(/"/g, "")}"` : val;
+}
+function toRfc3339Local(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  const off = -date.getTimezoneOffset();
+  const tz = off === 0 ? "Z" : `${off > 0 ? "+" : "-"}${pad(Math.floor(Math.abs(off) / 60))}:${pad(Math.abs(off) % 60)}`;
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}${tz}`;
+}
+function dayFilterQuery(key) {
+  const [y, m, dd] = key.split("-").map(Number);
+  const start = new Date(y, m - 1, dd, 0, 0, 0);
+  const end = new Date(y, m - 1, dd, 23, 59, 59);
+  const pad = (n) => String(n).padStart(2, "0");
+  const off = -end.getTimezoneOffset();
+  const tz = off === 0 ? "Z" : `${off > 0 ? "+" : "-"}${pad(Math.floor(Math.abs(off) / 60))}:${pad(Math.abs(off) % 60)}`;
+  const endStr = `${end.getFullYear()}-${pad(end.getMonth() + 1)}-${pad(end.getDate())}T23:59:59.999${tz}`;
+  return `after:${toRfc3339Local(start)} before:${endStr}`;
+}
+function tokenizeQuery(str) {
+  const out = [];
+  let cur = "", quoted = false;
+  for (const ch of str) {
+    if (ch === '"') { quoted = !quoted; cur += ch; }
+    else if (/\s/.test(ch) && !quoted) { if (cur) { out.push(cur); cur = ""; } }
+    else cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+function parseActiveFilters(q) {
+  const tokens = tokenizeQuery(q.trim());
+  const lower = new Set(tokens.map((t) => t.toLowerCase()));
+  const agents = new Set(), workspaces = new Set();
+  let afterDate = null, beforeDate = null;
+  for (const raw of tokens) {
+    const idx = raw.indexOf(":");
+    if (idx <= 0) continue;
+    const k = raw.slice(0, idx).toLowerCase();
+    const v = raw.slice(idx + 1).replace(/^"(.*)"$/, "$1").toLowerCase();
+    if (k === "agent" || k === "source") agents.add(v);
+    else if (k === "ws" || k === "workspace") workspaces.add(v);
+    else if (k === "after" && /^\d{4}-\d{2}-\d{2}t/.test(v)) afterDate = v.slice(0, 10);
+    else if (k === "before" && /^\d{4}-\d{2}-\d{2}t/.test(v)) beforeDate = v.slice(0, 10);
+  }
+  return { tokens, lower, agents, workspaces, dayKey: afterDate && afterDate === beforeDate ? afterDate : null };
+}
+let activeQuery = "";
+function syncFilterUI() {
+  const q = $("q").value.trim();
+  const parsed = parseActiveFilters(q);
+  $("q-clear").hidden = !q;
+  for (const btn of document.querySelectorAll("#presets .chip[data-preset]")) {
+    const preset = btn.dataset.preset.toLowerCase();
+    btn.setAttribute("aria-pressed", String(parsed.lower.has(preset)));
+  }
+  for (const btn of document.querySelectorAll("#agents .bar-row[data-agent]")) {
+    btn.classList.toggle("is-active", parsed.agents.has(btn.dataset.agent));
+  }
+  for (const btn of document.querySelectorAll("#workspaces .bar-row[data-ws]")) {
+    btn.classList.toggle("is-active", parsed.workspaces.has(btn.dataset.ws));
+  }
+  for (const cell of document.querySelectorAll("#heat i.is-active")) {
+    if (cell.dataset.k !== parsed.dayKey) cell.classList.remove("is-active");
+  }
+  if (parsed.dayKey) {
+    const target = $("heat").querySelector(`i[data-k="${parsed.dayKey}"]`);
+    if (target) target.classList.add("is-active");
+  }
+}
+function togglePreset(term) {
+  const tokens = tokenizeQuery($("q").value.trim());
+  const lowerTerm = term.toLowerCase();
+  const exists = tokens.some((t) => t.toLowerCase() === lowerTerm);
+  let next;
+  if (exists) {
+    next = tokens.filter((t) => t.toLowerCase() !== lowerTerm);
+  } else {
+    next = term.startsWith("after:")
+      ? tokens.filter((t) => !/^(after|before):/i.test(t))
+      : [...tokens];
+    next.push(term);
+  }
+  runQuery(next.join(" "), { scroll: false });
+}
 
 // ---------- fleet (full listing) ----------
 let fleetRows = [];
@@ -506,6 +1121,7 @@ let heatDays = new Map(), heatCell = null;
 const heatDate = (d) => d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
 function tipList(label, map, fmt, limit) {
   const list = [...map].sort((a, b) => b[1] - a[1]);
+  if (!list.length) return [];
   const shown = list.slice(0, limit), rest = list.length - shown.length;
   return [
     h("div", { class: "grp" }, label),
@@ -515,103 +1131,181 @@ function tipList(label, map, fmt, limit) {
 }
 function showHeatTip(cell) {
   const tip = $("heat-tip");
-  const [y, m, dd] = cell.dataset.k.split("-").map(Number);
-  const d = heatDays.get(cell.dataset.k);
+  const key = cell.dataset.k;
+  const [y, m, dd] = key.split("-").map(Number);
+  const d = heatDays.get(key);
   const head = h("b", {}, new Date(y, m - 1, dd).toLocaleDateString(undefined, { weekday: "long", year: "numeric", month: "short", day: "numeric" }));
-  if (!d) tip.replaceChildren(head, h("div", { class: "sum" }, "No sessions started"));
+  const hint = h("div", { class: "hint" }, cell.classList.contains("is-active") ? "Click to clear day filter" : "Click to filter sessions on this day");
+  if (!d) tip.replaceChildren(head, h("div", { class: "sum" }, "No sessions started"), hint);
   else tip.replaceChildren(head,
     h("div", { class: "sum" }, [`${d.n} session${d.n === 1 ? "" : "s"}`, d.out && `${compact(d.out)} out`, money(d.cost)].filter(Boolean).join(" · ")),
     ...tipList("agents", d.agents, (k) => k, 4),
-    ...tipList("workspaces", d.ws, base, 3));
+    ...tipList("workspaces", d.ws, base, 3),
+    hint);
   heatCell = cell;
   tip.hidden = false;
   const wrap = tip.parentElement.getBoundingClientRect(), c = cell.getBoundingClientRect();
   const left = Math.min(Math.max(0, c.left - wrap.left + c.width / 2 - tip.offsetWidth / 2), wrap.width - tip.offsetWidth);
   let top = c.top - wrap.top - tip.offsetHeight - 8;
-  if (wrap.top + top < 56) top = c.bottom - wrap.top + 8; // keep clear of the sticky header
+  if (wrap.top + top < 58) top = c.bottom - wrap.top + 8; // keep clear of the sticky header
   tip.style.left = `${left}px`; tip.style.top = `${top}px`;
 }
+function activateHeatCell(cell) {
+  const key = cell.dataset.k;
+  if (!key) return;
+  const q = dayFilterQuery(key);
+  if ($("q").value.trim() === q) runQuery("");
+  else runQuery(q);
+}
 $("heat").addEventListener("mouseover", (e) => { const c = e.target.closest("i[data-k]"); if (c && c !== heatCell) showHeatTip(c); });
+$("heat").addEventListener("focusin", (e) => { const c = e.target.closest("i[data-k]"); if (c && c !== heatCell) showHeatTip(c); });
 $("heat").addEventListener("mouseleave", () => { $("heat-tip").hidden = true; heatCell = null; });
+$("heat").addEventListener("focusout", (e) => { if (!$("heat").contains(e.relatedTarget)) { $("heat-tip").hidden = true; heatCell = null; } });
+$("heat").addEventListener("click", (e) => { const c = e.target.closest("i[data-k]"); if (c) activateHeatCell(c); });
+$("heat").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const c = e.target.closest("i[data-k]");
+  if (!c) return;
+  e.preventDefault();
+  activateHeatCell(c);
+});
+
 function renderFleet() {
   const rows = fleetRows, now = Date.now();
-  const cost = rows.reduce((a, r) => a + ((r.usage && r.usage.cost) || 0), 0);
-  const out = rows.reduce((a, r) => a + ((r.usage && r.usage.output) || 0), 0);
-  const day = rows.filter((r) => now - Date.parse(r.updated) < 86400e3).length;
-  const live = rows.filter((r) => r.liveness && r.liveness.state === "live").length;
-  $("stats").replaceChildren(...[
-    ["Sessions", rows.length.toLocaleString()],
-    ["Active 24h", day.toLocaleString()],
-    ["Output tokens", compact(out)],
-    ["Cost", money(cost) || "$0"],
-  ].map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v))));
+  const WEEKS = 20;
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const start = new Date(today); start.setDate(start.getDate() - ((start.getDay() + 6) % 7) - 7 * (WEEKS - 1));
+  const startMs = start.getTime();
+  const dayCutoff = now - 86400e3;
+  const weekCutoff = now - 7 * 86400e3;
+
+  // Single pass over fleetRows: KPI totals, 20-week heatmap buckets, agent counts, and 7-day workspaces
+  let cost = 0, out = 0, inp = 0, priced = 0, day = 0, week = 0, live = 0;
+  const days = new Map();
+  const agents = new Map();
+  const ws = new Map();
+
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const u = r.usage;
+    const rc = (u && u.cost) || 0;
+    const ro = (u && u.output) || 0;
+    const ri = (u && u.input) || 0;
+    if (u) {
+      priced++;
+      cost += rc;
+      out += ro;
+      inp += ri;
+    }
+    if (r._ts >= dayCutoff) day++;
+    if (r._ts >= weekCutoff) {
+      week++;
+      if (r.workspace) {
+        let w = ws.get(r.workspace);
+        if (!w) { w = { n: 0, cost: 0 }; ws.set(r.workspace, w); }
+        w.n++; w.cost += rc;
+      }
+    }
+    if (r.liveness && r.liveness.state === "live") live++;
+
+    let a = agents.get(r.source);
+    if (!a) { a = { n: 0, cost: 0 }; agents.set(r.source, a); }
+    a.n++; a.cost += rc;
+
+    if (r._createdTs >= startMs) {
+      const k = dayKey(new Date(r._createdTs));
+      let d = days.get(k);
+      if (!d) { d = { n: 0, cost: 0, out: 0, agents: new Map(), ws: new Map() }; days.set(k, d); }
+      d.n++; d.cost += rc; d.out += ro;
+      d.agents.set(r.source, (d.agents.get(r.source) || 0) + 1);
+      if (r.workspace) d.ws.set(r.workspace, (d.ws.get(r.workspace) || 0) + 1);
+    }
+  }
+
+  $("stats").replaceChildren(frag([
+    ["Sessions", rows.length.toLocaleString(), `${rows.length.toLocaleString()} total sessions · ${live} live · ${priced.toLocaleString()} with usage`],
+    ["Active 24h", day.toLocaleString(), `${day.toLocaleString()} updated in last 24h · ${week.toLocaleString()} in last 7 days`],
+    ["Output tokens", compact(out) || "0", `Output: ${out.toLocaleString()} · Input: ${inp.toLocaleString()} · Total: ${(inp + out).toLocaleString()} tokens`],
+    ["Cost", money(cost) || "$0", `${priced.toLocaleString()} priced sessions · exact $${cost.toFixed(4)}`],
+  ].map(([k, v, tip]) => h("div", { class: "stat", title: tip }, h("dt", {}, k), h("dd", {}, v)))));
   $("fleet-sub").textContent = `${live} process${live === 1 ? "" : "es"} attached`;
 
   // heatmap: 20 weeks, columns are weeks starting Monday
-  const WEEKS = 20;
-  const days = new Map();
-  for (const r of rows) {
-    const k = dayKey(new Date(r.created || r.updated));
-    const d = days.get(k) || { n: 0, cost: 0, out: 0, agents: new Map(), ws: new Map() };
-    d.n++; d.cost += (r.usage && r.usage.cost) || 0; d.out += (r.usage && r.usage.output) || 0;
-    d.agents.set(r.source, (d.agents.get(r.source) || 0) + 1);
-    d.ws.set(r.workspace, (d.ws.get(r.workspace) || 0) + 1);
-    days.set(k, d);
-  }
   heatDays = days;
-  const today = new Date(); today.setHours(0, 0, 0, 0);
-  const start = new Date(today); start.setDate(start.getDate() - ((start.getDay() + 6) % 7) - 7 * (WEEKS - 1));
   const cells = [], vals = [];
   for (let i = 0; i < WEEKS * 7; i++) {
     const d = new Date(start); d.setDate(start.getDate() + i);
-    const n = (days.get(dayKey(d)) || {}).n || 0;
-    cells.push([d, n]); if (d <= today) vals.push(n);
+    const k = dayKey(d);
+    const n = (days.get(k) || {}).n || 0;
+    cells.push([d, k, n]); if (d <= today) vals.push(n);
   }
   const max = Math.max(1, ...vals);
-  const level = (n) => n === 0 ? 0 : Math.min(4, 1 + Math.floor((Math.sqrt(n) / Math.sqrt(max)) * 3.999));
+  const sqrtMax = Math.sqrt(max);
+  const level = (n) => n === 0 ? 0 : Math.min(4, 1 + Math.floor((Math.sqrt(n) / sqrtMax) * 3.999));
   $("heat").style.gridTemplateColumns = `auto repeat(${WEEKS}, 1fr)`;
-  $("heat").replaceChildren(...cells.slice(0, 7).map(([d]) => h("span", { "aria-hidden": "true" }, d.toLocaleDateString(undefined, { weekday: "short" }))), ...cells.map(([d, n]) => d > today
-    ? h("i", { class: "future" })
-    : h("i", { "data-l": level(n), "data-k": dayKey(d), role: "img", "aria-label": `${heatDate(d)}: ${n} session${n === 1 ? "" : "s"}` })));
+  const heatNodes = [
+    ...cells.slice(0, 7).map(([d]) => h("span", { "aria-hidden": "true" }, d.toLocaleDateString(undefined, { weekday: "short" }))),
+    ...cells.map(([d, k, n]) => d > today
+      ? h("i", { class: "future", "aria-hidden": "true" })
+      : h("i", {
+          "data-l": level(n),
+          "data-k": k,
+          role: "button",
+          tabindex: 0,
+          "aria-label": `${heatDate(d)}: ${n} session${n === 1 ? "" : "s"}. Click to filter.`,
+        })),
+  ];
+  $("heat").replaceChildren(frag(heatNodes));
   if (heatCell && !heatCell.isConnected) { $("heat-tip").hidden = true; heatCell = null; }
-  $("heat-from").textContent = `${start.toLocaleDateString(undefined, { month: "short", day: "numeric" })} → today (${Math.round((today - start) / 86400e3) + 1} days)`;
-  $("heat-max").textContent = `busiest day ${max}`;
+  $("heat-from").textContent = `${start.toLocaleDateString(undefined, { month: "short", day: "numeric" })} → today (${Math.round((today - start) / 86400e3) + 1}d)`;
+  $("heat-max").textContent = `peak ${max}/day`;
 
   // by agent
-  const agents = new Map();
-  for (const r of rows) {
-    const a = agents.get(r.source) || { n: 0, cost: 0 };
-    a.n++; a.cost += (r.usage && r.usage.cost) || 0; agents.set(r.source, a);
-  }
   const agentList = [...agents].sort((a, b) => b[1].n - a[1].n);
   const amax = agentList.length ? agentList[0][1].n : 1;
-  $("agents").replaceChildren(...agentList.flatMap(([name, a]) => [
-    h("button", { class: "name", onclick: () => runQuery(`agent:${name}`), title: `List ${name} sessions` }, name),
-    h("div", { class: "track" }, h("i", { style: `width:${(a.n / amax) * 100}%` })),
-    h("span", { class: "num" }, a.n.toLocaleString()),
-    h("span", { class: "num cost" }, money(a.cost) || "—"),
-  ]));
+  $("agents").replaceChildren(frag(agentList.length ? agentList.map(([name, a], idx) => {
+    const q = `agent:${quoteQueryVal(name)}`;
+    return h("button", {
+      type: "button",
+      class: "bar-row",
+      "data-agent": name.toLowerCase(),
+      "data-lead": idx === 0 ? "true" : null,
+      title: `Filter sessions by ${name} (${a.n.toLocaleString()})`,
+      onclick: () => runQuery($("q").value.trim() === q ? "" : q),
+    },
+      h("span", { class: "name" }, agentDot(name), h("span", { class: "name-txt" }, name)),
+      h("div", { class: "track" }, h("i", { style: `width:${(a.n / amax) * 100}%` })),
+      h("span", { class: "num" }, a.n.toLocaleString()),
+      h("span", { class: "num cost" }, money(a.cost) || "—"));
+  }) : [h("div", { class: "bar-empty" }, "No sessions yet.")]));
 
   // workspaces, last 7 days
-  const ws = new Map();
-  for (const r of rows) {
-    if (now - Date.parse(r.updated) > 7 * 86400e3) continue;
-    const w = ws.get(r.workspace) || { n: 0, cost: 0 };
-    w.n++; w.cost += (r.usage && r.usage.cost) || 0; ws.set(r.workspace, w);
-  }
   const wsList = [...ws].sort((a, b) => b[1].n - a[1].n).slice(0, 8);
   const wmax = wsList.length ? wsList[0][1].n : 1;
-  $("workspaces").replaceChildren(...(wsList.length ? wsList.flatMap(([path, w]) => [
-    h("button", { class: "name", title: short(path), onclick: () => runQuery(`ws:${base(path)} after:7d`) }, base(path)),
-    h("div", { class: "track" }, h("i", { style: `width:${(w.n / wmax) * 100}%` })),
-    h("span", { class: "num" }, w.n),
-    h("span", { class: "num cost" }, money(w.cost) || "—"),
-  ]) : [h("span", { class: "none", style: "grid-column:1/-1" }, "No sessions in the last 7 days.")]));
+  $("workspaces").replaceChildren(frag(wsList.length ? wsList.map(([path, w], idx) => {
+    const name = base(path);
+    const q = `ws:${quoteQueryVal(name)} after:7d`;
+    return h("button", {
+      type: "button",
+      class: "bar-row",
+      "data-ws": name.toLowerCase(),
+      "data-lead": idx === 0 ? "true" : null,
+      title: `${short(path)} — click to filter last 7 days`,
+      onclick: () => runQuery($("q").value.trim() === q ? "" : q),
+    },
+      h("span", { class: "name" }, h("span", { class: "name-txt" }, name)),
+      h("div", { class: "track" }, h("i", { style: `width:${(w.n / wmax) * 100}%` })),
+      h("span", { class: "num" }, w.n.toLocaleString()),
+      h("span", { class: "num cost" }, money(w.cost) || "—"));
+  }) : [h("div", { class: "bar-empty" }, "No sessions in the last 7 days.")]));
+
+  syncFilterUI();
 }
+
 async function loadFleet() {
   try {
     const data = await api("/v1/sessions?limit=0");
-    fleetRows = data.sessions || [];
+    fleetRows = prepRows(data.sessions || []);
     renderFleet();
     if (!$("q").value.trim()) showTable(fleetRows);
   } catch (err) {
@@ -620,9 +1314,9 @@ async function loadFleet() {
 }
 
 // ---------- sessions table ----------
-let tableRows = [], sortKey = "updated", sortDir = -1;
+let tableRows = [], renderedRows = [], sortKey = "updated", sortDir = -1, selectedKey = null;
 const SORT = {
-  updated: (r) => Date.parse(r.updated) || 0,
+  updated: (r) => r._ts || 0,
   source: (r) => r.source,
   title: (r) => (r.title || "").toLowerCase(),
   model: (r) => r.model || "",
@@ -631,10 +1325,46 @@ const SORT = {
   size: (r) => r.size_bytes || 0,
   status: (r) => STATUS_ORDER[statusOf(r)] ?? 9,
 };
+
+function renderTableSkeleton() {
+  const widths = [
+    ["46px", "68px", "66%", "96px", "44px", "48px", "50px", "64px"],
+    ["40px", "58px", "54%", "112px", "52px", "42px", "46px", "58px"],
+    ["52px", "72px", "76%", "88px", "40px", "54px", "52px", "66px"],
+    ["44px", "64px", "60%", "104px", "48px", "46px", "44px", "60px"],
+    ["48px", "60px", "70%", "92px", "42px", "50px", "48px", "62px"],
+    ["38px", "66px", "50%", "98px", "46px", "44px", "50px", "56px"],
+  ];
+  $("rows").replaceChildren(frag(widths.map((w) => h("tr", { class: "skel-row", "aria-hidden": "true" },
+    h("td", {}, h("span", { class: "skel", style: `width:${w[0]}` })),
+    h("td", {}, h("span", { class: "skel", style: `width:${w[1]}` })),
+    h("td", {}, h("span", { class: "skel", style: `width:${w[2]}` }), h("span", { class: "skel skel-sub" })),
+    h("td", { class: "hide-sm" }, h("span", { class: "skel", style: `width:${w[3]}` })),
+    h("td", { class: "r hide-sm" }, h("span", { class: "skel", style: `width:${w[4]}` })),
+    h("td", { class: "r" }, h("span", { class: "skel", style: `width:${w[5]}` })),
+    h("td", { class: "r hide-sm" }, h("span", { class: "skel", style: `width:${w[6]}` })),
+    h("td", {}, h("span", { class: "skel", style: `width:${w[7]}` }))))));
+}
+
+function updateRowSelection(scrollIntoView = false, focusRow = false) {
+  const trs = $("rows").querySelectorAll("tr[data-key]");
+  for (const tr of trs) {
+    const match = tr.dataset.key === selectedKey;
+    tr.classList.toggle("is-selected", match);
+    if (match) {
+      if (focusRow) tr.focus({ preventScroll: true });
+      if (scrollIntoView) tr.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
+    }
+  }
+}
+
 function renderTable() {
   const f = SORT[sortKey];
   const shown = $("limit").value === "0" ? Infinity : Number($("limit").value);
   const rows = [...tableRows].sort((a, b) => { const x = f(a), y = f(b); return (x < y ? -1 : x > y ? 1 : 0) * sortDir; }).slice(0, shown);
+  renderedRows = rows;
+  if (selectedKey && !rows.some((r) => rowKey(r) === selectedKey)) selectedKey = null;
+
   $("table-sub").textContent = `${tableRows.length.toLocaleString()} match${tableRows.length === 1 ? "" : "es"}${rows.length < tableRows.length ? ` · showing ${rows.length.toLocaleString()}` : ""}`;
   const now = Date.now();
   for (const th of document.querySelectorAll("th[data-k]")) {
@@ -643,51 +1373,109 @@ function renderTable() {
   }
   const tbody = $("rows");
   if (!rows.length) {
-    tbody.replaceChildren(h("tr", {}, h("td", { colspan: 8, class: "dim" }, "No sessions match this query.")));
+    const q = $("q").value.trim();
+    tbody.replaceChildren(h("tr", { class: "empty-row" },
+      h("td", { colspan: 8 },
+        h("div", { class: "table-empty" },
+          h("div", {}, h("strong", {}, q ? "No matching sessions." : "No sessions found."),
+            q ? ` Nothing matched “${q}”.` : " Sessions will appear here once indexed."),
+          q && h("button", { type: "button", class: "btn-subtle", onclick: () => clearQuery() }, "Clear query")))));
     return;
   }
-  tbody.replaceChildren(...rows.map((r) => {
+  tbody.replaceChildren(frag(rows.map((r) => {
     const u = r.usage || {};
-    return h("tr", { tabindex: 0, onclick: () => openTranscript(r), onkeydown: (e) => e.key === "Enter" && openTranscript(r) },
-      h("td", {}, h("time", { datetime: r.updated, title: absTime(r.updated) }, ago(r.updated, now))),
-      h("td", { class: "dim" }, r.source),
-      h("td", {}, h("div", { class: "t", title: r.title || "" }, r.title || h("span", { class: "none" }, r.id)), h("div", { class: "w", title: r.workspace }, short(r.workspace))),
+    const key = rowKey(r);
+    return h("tr", {
+      tabindex: 0,
+      "data-key": key,
+      class: key === selectedKey ? "is-selected" : null,
+      onclick: () => { selectedKey = key; updateRowSelection(false); openTranscript(r); },
+      onkeydown: (e) => {
+        if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); selectedKey = key; updateRowSelection(false); openTranscript(r); }
+      },
+    },
+      h("td", {}, h("time", { datetime: r.updated, title: absTime(r.updated) }, ago(r.updated, now, r._ts))),
+      h("td", { class: "dim" }, h("span", { class: "agent-cell" }, agentDot(r.source), r.source)),
+      h("td", {}, h("div", { class: "t", title: r.title || "" }, r.title || h("span", { class: "none" }, r.id)), h("div", { class: "w", title: r.workspace || "" }, short(r.workspace))),
       h("td", { class: "dim hide-sm" }, r.model || none()),
       h("td", { class: "r num hide-sm" }, compact(u.output) || none()),
       h("td", { class: "r num" }, money(u.cost) || none()),
       h("td", { class: "r num dim hide-sm" }, bytes(r.size_bytes) || none()),
       h("td", {}, statusEl(statusOf(r))));
-  }));
+  })));
 }
+
 // The listing's server-side order is not newest-first, so always fetch every
 // match and sort/cap in the page; the row select only limits what is drawn.
-function showTable(rows) {
+function showTable(rows, warnings = []) {
   tableRows = rows;
   $("qerr").hidden = true;
+  if (warnings && warnings.length) {
+    $("qwarn").textContent = warnings.join(" · ");
+    $("qwarn").hidden = false;
+  } else {
+    $("qwarn").hidden = true;
+  }
   renderTable();
 }
+
+function clearQuery() {
+  $("q").value = "";
+  activeQuery = "";
+  queryToken++;
+  syncFilterUI();
+  showTable(fleetRows, []);
+}
+
 let queryToken = 0;
-async function runQuery(q) {
-  if (q != null) $("q").value = q;
+async function runQuery(q, opts = {}) {
+  const fromCaller = q != null;
+  if (fromCaller) $("q").value = q;
   const query = $("q").value.trim();
+  activeQuery = query;
+  syncFilterUI();
+  if (!query && fleetRows.length) {
+    queryToken++;
+    showTable(fleetRows, []);
+    return;
+  }
   const mine = ++queryToken;
   $("table-sub").textContent = "loading…";
+  $("qerr").hidden = true;
+  $("qwarn").hidden = true;
+  renderTableSkeleton();
   try {
     const data = await api(`/v1/sessions?limit=0${query ? "&q=" + encodeURIComponent(query) : ""}`);
     if (mine !== queryToken) return;
-    showTable(data.sessions || []);
+    showTable(prepRows(data.sessions || []), data.warnings || []);
   } catch (err) {
     if (mine !== queryToken) return;
     $("qerr").textContent = `Query failed: ${err.message}`;
     $("qerr").hidden = false;
     $("table-sub").textContent = "";
+    renderTable();
   }
-  if (q != null) $("table").scrollIntoView({ behavior: "smooth", block: "start" });
+  if (fromCaller && opts.scroll !== false) {
+    $("table").scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" });
+  }
 }
+
 $("qform").addEventListener("submit", (e) => { e.preventDefault(); runQuery(); });
+$("q").addEventListener("input", syncFilterUI);
+$("q-clear").addEventListener("click", clearQuery);
+$("q-jump").addEventListener("click", () => {
+  $("q").focus();
+  $("q").select();
+  $("table").scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "nearest" });
+});
+$("presets").addEventListener("click", (e) => {
+  const btn = e.target.closest(".chip[data-preset]");
+  if (btn) togglePreset(btn.dataset.preset);
+});
 $("limit").addEventListener("change", renderTable);
 for (const th of document.querySelectorAll("th[data-k]")) th.addEventListener("click", () => {
-  if (sortKey === th.dataset.k) sortDir = -sortDir; else { sortKey = th.dataset.k; sortDir = ["title", "source", "model", "status"].includes(sortKey) ? 1 : -1; }
+  if (sortKey === th.dataset.k) sortDir = -sortDir;
+  else { sortKey = th.dataset.k; sortDir = ["title", "source", "model", "status"].includes(sortKey) ? 1 : -1; }
   renderTable();
 });
 
@@ -919,6 +1707,16 @@ function renderMarkdown(src, cls = "") {
   sanitize(tpl.content);
   const el = h("div", { class: `md ${cls}`.trim() });
   el.append(document.importNode(tpl.content, true));
+  // Enhance fenced code blocks with trusted Copy buttons after sanitization
+  for (const pre of el.querySelectorAll("pre")) {
+    const code = pre.querySelector(":scope > code");
+    if (!code) continue;
+    const lang = code.dataset.lang || "code";
+    const copyBtn = makeCopyButton("code-copy", "Copy", code.textContent || "", "Copy code block");
+    const wrap = h("div", { class: "code-wrap" }, h("div", { class: "code-head" }, h("span", {}, lang), copyBtn));
+    pre.replaceWith(wrap);
+    wrap.append(pre);
+  }
   return el;
 }
 
@@ -942,17 +1740,20 @@ function renderBlock(b) {
 async function openTranscript(r) {
   const key = rowKey(r); openKey = key;
   lastFocus = document.activeElement;
-  const dr = $("drawer"); dr.hidden = false;
+  $("drawer-scrim").hidden = false;
+  $("drawer").hidden = false;
   $("d-title").textContent = r.title || r.id;
+  $("d-turns").hidden = true;
   const u = r.usage || {};
-  $("d-meta").replaceChildren(...[
-    h("span", {}, r.source), r.model && h("span", {}, r.model),
-    h("span", { title: r.workspace }, short(r.workspace)),
+  $("d-meta").replaceChildren(frag([
+    h("span", { class: "agent-tag" }, agentDot(r.source), r.source),
+    r.model && h("span", {}, r.model),
     r.branch && h("span", {}, r.branch),
-    h("span", { class: "mono", title: "session id" }, r.id),
     money(u.cost) && h("span", { class: "mono" }, money(u.cost)),
-    h("span", {}, "updated ", h("time", { title: absTime(r.updated) }, ago(r.updated))),
-  ].filter(Boolean));
+    h("span", {}, "updated ", h("time", { title: absTime(r.updated) }, ago(r.updated, Date.now(), r._ts))),
+    r.workspace && makeCopyButton("copy-chip", short(r.workspace), r.workspace, `Copy workspace path: ${r.workspace}`),
+    makeCopyButton("copy-chip", r.id, r.id, `Copy session ID: ${r.id}`),
+  ].filter(Boolean)));
   const body = $("d-body");
   body.replaceChildren(h("div", { class: "dstatus" }, "Loading transcript…"));
   $("d-close").focus();
@@ -961,11 +1762,13 @@ async function openTranscript(r) {
     const t = await api(`/v1/sessions/${encodeURIComponent(r.id)}/transcript?${qs}`);
     if (openKey !== key) return;
     const turns = t.turns || [];
+    $("d-turns").textContent = `${turns.length} turn${turns.length === 1 ? "" : "s"}`;
+    $("d-turns").hidden = false;
     if (!turns.length) { body.replaceChildren(h("div", { class: "dstatus" }, "This transcript has no turns.")); return; }
-    body.replaceChildren(...turns.map((tu) => h("div", { class: "turn", "data-role": tu.role },
+    body.replaceChildren(frag(turns.map((tu) => h("div", { class: "turn", "data-role": tu.role },
       h("div", { class: "turn-h" }, h("b", {}, tu.role), tu.timestamp && h("time", { title: absTime(tu.timestamp) }, new Date(tu.timestamp).toLocaleTimeString()),
         tu.model && h("span", {}, tu.model), tu.usage && tu.usage.cost ? h("span", { class: "num" }, money(tu.usage.cost)) : null),
-      ...(tu.blocks || []).map(renderBlock))));
+      ...(tu.blocks || []).map(renderBlock)))));
     body.scrollTop = body.scrollHeight;
   } catch (err) {
     if (openKey !== key) return;
@@ -974,15 +1777,59 @@ async function openTranscript(r) {
 }
 function closeDrawer() {
   if ($("drawer").hidden) return;
-  $("drawer").hidden = true; openKey = null;
+  $("drawer").hidden = true;
+  $("drawer-scrim").hidden = true;
+  openKey = null;
   if (lastFocus && lastFocus.isConnected) lastFocus.focus();
 }
 $("d-close").addEventListener("click", closeDrawer);
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+$("drawer-scrim").addEventListener("click", closeDrawer);
 $("d-think").addEventListener("change", (e) => $("d-body").classList.toggle("no-think", !e.target.checked));
 $("d-tools").addEventListener("change", (e) => $("d-body").classList.toggle("no-tools", !e.target.checked));
+$("d-top").addEventListener("click", () => $("d-body").scrollTo({ top: 0, behavior: reducedMotion() ? "auto" : "smooth" }));
+$("d-bottom").addEventListener("click", () => $("d-body").scrollTo({ top: $("d-body").scrollHeight, behavior: reducedMotion() ? "auto" : "smooth" }));
+
+// ---------- keyboard navigation ----------
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const target = e.target;
+  const typing = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable);
+
+  if (e.key === "Escape") {
+    if (!$("drawer").hidden) { closeDrawer(); return; }
+    if (document.activeElement === $("q")) { $("q").blur(); return; }
+    if (selectedKey) { selectedKey = null; updateRowSelection(false); }
+    return;
+  }
+  if (typing) return;
+
+  if (e.key === "/") {
+    e.preventDefault();
+    $("q").focus();
+    $("q").select();
+    return;
+  }
+  if (!$("drawer").hidden || !renderedRows.length) return;
+
+  if (e.key === "j" || e.key === "k") {
+    e.preventDefault();
+    const cur = selectedKey ? renderedRows.findIndex((r) => rowKey(r) === selectedKey) : -1;
+    const nextIdx = e.key === "j"
+      ? (cur < 0 ? 0 : Math.min(renderedRows.length - 1, cur + 1))
+      : (cur <= 0 ? 0 : cur - 1);
+    selectedKey = rowKey(renderedRows[nextIdx]);
+    updateRowSelection(true, true);
+    return;
+  }
+  if (e.key === "Enter" && selectedKey) {
+    if (target && target.closest("button, a, select, input, tr, [role='button']")) return;
+    const row = renderedRows.find((r) => rowKey(r) === selectedKey);
+    if (row) { e.preventDefault(); openTranscript(row); }
+  }
+});
 
 // ---------- boot ----------
+renderTableSkeleton();
 api("/v1/healthz").then((hz) => { $("hostinfo").textContent = `${hz.host} · v${hz.version}`; })
   .catch((err) => setConn("down", `API unreachable: ${err.message}`));
 connectStream();

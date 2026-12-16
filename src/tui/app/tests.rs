@@ -2129,3 +2129,149 @@ fn a_rescan_rereads_warnings_json_and_a_broken_file_takes_the_silenced_lines_pla
     );
     assert!(app.failures()[2].starts_with("warnings.json: "));
 }
+
+#[test]
+fn virtualized_large_lists_render_the_selected_group_and_session() {
+    let mut sessions = Vec::with_capacity(1500);
+    for i in 0..1500usize {
+        let mut s = recent(
+            SourceId::Omp,
+            &format!("s-{i:04}"),
+            &format!("/home/u/work/proj-{:03}", i % 150),
+            i64::try_from(i % 30).unwrap(),
+        );
+        s.title = Some(format!("UniqueSessionTitle-{i:04}"));
+        sessions.push(s);
+    }
+    let mut app = app_with(sessions);
+
+    // Virtualized groups pane: jump to bottom group and verify it paints.
+    app.handle(Action::Bottom);
+    let last_group = app.groups()[app.group_selected()].label.clone();
+    let buf = paint(&mut app, 150, 30);
+    assert!(
+        painted_text(&buf).contains(&last_group),
+        "selected bottom group {last_group:?} must be visible in virtualized list"
+    );
+
+    // Virtualized sessions pane: 1,500 sessions in Timeline view, jump around.
+    app.show(Grouping::Timeline);
+    app.focus = Pane::Sessions;
+    for target in [0usize, 750, 1499] {
+        app.session_sel = target;
+        let expected = app.label_ref(app.selected_session().unwrap()).text.clone();
+        let buf = paint(&mut app, 150, 30);
+        let text = painted_text(&buf);
+        assert!(
+            text.contains(&expected),
+            "selected session {expected:?} at index {target} must be visible"
+        );
+        // Selected item must remain inside the virtualized viewport.
+        assert!(app.session_scroll() <= target);
+    }
+}
+
+#[test]
+fn navigation_bar_switches_between_wide_tabs_and_narrow_breadcrumbs() {
+    let mut live_a = recent(SourceId::Claude, "live-a", "/w/one", 0);
+    live_a.liveness = Liveness::Live { pid: 101 };
+    let mut live_b = recent(SourceId::Codex, "live-b", "/w/two", 0);
+    live_b.liveness = Liveness::Probably { pid: 102 };
+    let mut app = app_with(vec![
+        live_a,
+        live_b,
+        recent(SourceId::Omp, "idle", "/w/one", 2),
+    ]);
+    app.set_read_only(true);
+    assert_eq!(app.live_count(), 2);
+
+    // Wide (>= 90 cols): view switcher + live fleet badge + read-only badge.
+    let wide = paint(&mut app, 120, 24);
+    let nav_wide: String = (0..120).map(|x| wide[(x, 0)].symbol()).collect();
+    for view in [
+        "1 workspace",
+        "2 agent",
+        "3 branch",
+        "4 fleet",
+        "5 host",
+        "6 timeline",
+    ] {
+        assert!(nav_wide.contains(view), "missing {view:?} in {nav_wide:?}");
+    }
+    assert!(
+        nav_wide.contains("● 2 live"),
+        "missing live badge in {nav_wide:?}"
+    );
+    assert!(
+        nav_wide.contains("read-only"),
+        "missing read-only badge in {nav_wide:?}"
+    );
+
+    // Medium (65..90 cols): compact breadcrumb instead of 6-view tab bar.
+    let mid = paint(&mut app, 80, 24);
+    let nav_mid: String = (0..80).map(|x| mid[(x, 0)].symbol()).collect();
+    assert!(
+        nav_mid.contains("workspace › sessions › transcript"),
+        "{nav_mid:?}"
+    );
+    assert!(!nav_mid.contains("6 timeline"), "{nav_mid:?}");
+    assert!(nav_mid.contains("● 2 live"), "{nav_mid:?}");
+
+    // Narrow (< 65 cols): only the focused pane label.
+    app.focus = Pane::Sessions;
+    let narrow = paint(&mut app, 50, 24);
+    let nav_narrow: String = (0..50).map(|x| narrow[(x, 0)].symbol()).collect();
+    assert!(nav_narrow.contains("sessions"), "{nav_narrow:?}");
+    assert!(!nav_narrow.contains("transcript"), "{nav_narrow:?}");
+    assert!(nav_narrow.contains("read-only"), "{nav_narrow:?}");
+}
+
+#[test]
+fn polished_chrome_displays_cost_activity_following_and_percentage() {
+    let mut s = recent(SourceId::Claude, "rich", "/w/app", 0);
+    s.title = Some("Polish TUI".into());
+    s.model = Some("claude-sonnet-4".into());
+    s.liveness = Liveness::Live { pid: 42 };
+    s.usage = Some(crate::model::Usage {
+        input: 1000,
+        output: 500,
+        cost: 0.42,
+    });
+    let mut proc = crate::runtime::live::Process::stub(42, SourceId::Claude, None);
+    proc.activity = Activity::Working;
+    let fleet = Fleet::of(vec![proc]);
+    let mut app = App::new(
+        Path::new("/home/u"),
+        Vec::new(),
+        vec![s],
+        Vec::new(),
+        None,
+        None,
+        fleet,
+    );
+    assert!(matches!(
+        app.label_ref(app.selected_session().unwrap()),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    assert!(!app.is_marked(app.selected_session().unwrap()));
+    app.handle(Action::ToggleMark);
+    assert!(app.is_marked(app.selected_session().unwrap()));
+
+    let mut transcript = Transcript::new("rich", SourceId::Claude);
+    let mut turn = Turn::new(Role::Assistant);
+    turn.blocks
+        .push(Block::text("line one\n\nline two\n\nline three"));
+    transcript.push(turn);
+    app.transcript = Some(transcript);
+    app.follow = true;
+    app.focus = Pane::Transcript;
+    app.rerender();
+
+    let buf = paint(&mut app, 160, 28);
+    let text = painted_text(&buf);
+    assert!(text.contains("$0.42"), "cost badge missing");
+    assert!(text.contains("working"), "activity pill missing");
+    assert!(text.contains("claude-sonnet-4"), "model pill missing");
+    assert!(text.contains("● following"), "following indicator missing");
+    assert!(text.contains('%'), "scroll percentage missing");
+}

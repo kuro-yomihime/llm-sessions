@@ -1,8 +1,6 @@
 //! Markdown tables: parsing GFM rows and laying them out to a column.
 
-use ratatui::text::Span;
-
-use super::wrap::wrap_rendered;
+use super::wrap::{cell_width, wrap_rendered};
 use super::{Accent, Emphasis, LineKind, Rail, RenderedLine, inline};
 
 /// Cells between two table columns. Two is enough to read as a gap and
@@ -144,7 +142,7 @@ fn flush_table(out: &mut Vec<RenderedLine>, table: &mut Vec<RenderedLine>, width
         .map(|column| {
             cells
                 .iter()
-                .map(|row| Span::raw(row[column].0.as_str()).width())
+                .map(|row| cell_width(row[column].0.as_str()))
                 .max()
                 .unwrap_or_default()
         })
@@ -246,7 +244,7 @@ fn table_row(
                 if column > 0 {
                     text.push_str(&" ".repeat(COLUMN_GAP));
                 }
-                let pad = width.saturating_sub(Span::raw(body).width());
+                let pad = width.saturating_sub(cell_width(body));
                 let lead = match align.get(column).copied().unwrap_or(Align::Left) {
                     Align::Left => 0,
                     Align::Center => pad / 2,

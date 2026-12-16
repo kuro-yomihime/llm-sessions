@@ -189,6 +189,16 @@ impl Query {
             }
         }
 
+        // Preserve the order of host prefixes exposed by hosts().
+        query.predicates.sort_by_key(|predicate| {
+            matches!(
+                predicate,
+                Predicate::Host(_)
+                    | Predicate::Workspace(_)
+                    | Predicate::Model(_)
+                    | Predicate::Branch(_)
+            )
+        });
         query
     }
 
@@ -202,32 +212,7 @@ impl Query {
     }
 
     fn matches_with_title(&self, session: &SessionSummary, title: Option<&str>) -> bool {
-        if !self.free_terms.is_empty() {
-            let mut searchable = String::new();
-            if let Some(title) = title {
-                searchable.push_str(title);
-                searchable.push('\n');
-            }
-            if let Some(workspace) = &session.workspace {
-                searchable.push_str(&workspace.to_string_lossy());
-                searchable.push('\n');
-            }
-            searchable.push_str(session.source.name());
-            if let Some(origin_label) = &session.origin_label {
-                searchable.push('\n');
-                searchable.push_str(origin_label);
-            }
-            let searchable = searchable.to_lowercase();
-            if self
-                .free_terms
-                .iter()
-                .any(|term| !searchable.contains(term))
-            {
-                return false;
-            }
-        }
-
-        self.predicates.iter().all(|predicate| match predicate {
+        if !self.predicates.iter().all(|predicate| match predicate {
             Predicate::Source(value) => session.source.name().starts_with(value),
             Predicate::Host(value) => {
                 if session.is_local() {
@@ -236,21 +221,21 @@ impl Query {
                     session
                         .origin_label
                         .as_deref()
-                        .is_some_and(|host| fold(host).starts_with(value))
+                        .is_some_and(|host| starts_folded(host, value))
                 }
             }
             Predicate::Workspace(value) => session
                 .workspace
                 .as_ref()
-                .is_some_and(|path| path.to_string_lossy().to_lowercase().contains(value)),
+                .is_some_and(|path| contains_folded(&path.to_string_lossy(), value)),
             Predicate::Model(value) => session
                 .model
                 .as_deref()
-                .is_some_and(|model| fold(model).contains(value)),
+                .is_some_and(|model| contains_folded(model, value)),
             Predicate::Branch(value) => session
                 .branch
                 .as_deref()
-                .is_some_and(|branch| fold(branch).contains(value)),
+                .is_some_and(|branch| contains_folded(branch, value)),
             Predicate::Id(value) => session.id.starts_with(value),
             Predicate::After(time) => session.updated >= *time,
             Predicate::Before(time) => session.updated <= *time,
@@ -266,6 +251,30 @@ impl Query {
                 Archived::Yes | Archived::Only => session.archived,
                 Archived::No => !session.archived,
             },
+        }) {
+            return false;
+        }
+        if self.free_terms.is_empty() {
+            return true;
+        }
+        let workspace = session
+            .workspace
+            .as_deref()
+            .map(|path| path.to_string_lossy());
+        let fields = [
+            title,
+            workspace.as_deref(),
+            Some(session.source.name()),
+            session.origin_label.as_deref(),
+        ];
+        self.free_terms.iter().all(|term| {
+            if term.contains('\n') {
+                return matches_multiline(fields, term);
+            }
+            fields
+                .iter()
+                .flatten()
+                .any(|field| contains_folded(field, term))
         })
     }
 
@@ -366,6 +375,69 @@ fn tokenize(input: &str) -> Vec<(String, bool)> {
     terms
 }
 
+// Needles have already been lowercased by the parser.
+fn starts_folded(text: &str, needle: &str) -> bool {
+    if text.is_ascii() && needle.is_ascii() {
+        text.as_bytes()
+            .get(..needle.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        text.to_lowercase().starts_with(needle)
+    }
+}
+
+fn contains_folded(text: &str, needle: &str) -> bool {
+    if text.is_ascii() && needle.is_ascii() {
+        let Some((&first, rest)) = needle.as_bytes().split_first() else {
+            return true;
+        };
+        let mut bytes = text.as_bytes();
+        while bytes.len() >= needle.len() {
+            if bytes[0].to_ascii_lowercase() == first
+                && bytes[1..needle.len()].eq_ignore_ascii_case(rest)
+            {
+                return true;
+            }
+            bytes = &bytes[1..];
+        }
+        false
+    } else {
+        text.to_lowercase().contains(needle)
+    }
+}
+
+// Quoted terms can span the newlines separating searchable fields. Stream
+// those separators too, without constructing a combined search string.
+fn matches_multiline(fields: [Option<&str>; 4], needle: &str) -> bool {
+    use std::borrow::Cow;
+    let fields = fields.map(|field| {
+        field.map(|text| {
+            if text.is_ascii() {
+                Cow::Borrowed(text)
+            } else {
+                Cow::Owned(text.to_lowercase())
+            }
+        })
+    });
+    let mut bytes = fields
+        .iter()
+        .flatten()
+        .enumerate()
+        .flat_map(|(i, field)| (i != 0).then_some(b'\n').into_iter().chain(field.bytes()));
+    while let Some(first) = bytes.next() {
+        if first.eq_ignore_ascii_case(&needle.as_bytes()[0])
+            && bytes
+                .clone()
+                .take(needle.len() - 1)
+                .map(|b| b.to_ascii_lowercase())
+                .eq(needle.bytes().skip(1))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn fold(value: &str) -> String {
     value.to_lowercase()
 }
@@ -433,6 +505,29 @@ mod tests {
             origin_label: None,
             origin_id: None,
             routes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn folded_fields_preserve_unicode_and_title_visibility() {
+        for (word, term) in [("CaChe", "cAcHe"), ("ÉCOLE", "école"), ("İ", "i\u{307}")] {
+            let mut row = session(SourceId::Omp, "Secret", &format!("/work/{word}"));
+            row.model = Some(format!("model-{word}"));
+            row.branch = Some(format!("feature/{word}"));
+            row.origin_label = Some(format!("{word}-host"));
+            let query = Query::parse(&format!(
+                "SECRET {term} OMP host:{term} ws:{term} model:{term} branch:{term}"
+            ));
+            assert!(query.matches(&row));
+            let filters = Filters {
+                query: &query,
+                hits: None,
+                show_archived: true,
+                live_only: false,
+            };
+            assert!(!eligible_with_title(&row, &filters, None));
+            assert!(!Query::parse("host:host").matches(&row));
+            assert!(Query::parse(&format!("\"cret\n/work/{term}\nomp\"")).matches(&row));
         }
     }
 
