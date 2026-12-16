@@ -27,19 +27,21 @@ doc:
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked
 
 # Run the full test suite (prefers cargo-nextest when installed).
+[positional-arguments]
 test *args:
     @if command -v cargo-nextest >/dev/null 2>&1; then \
-        cargo nextest run --all-targets --locked {{args}}; \
+        cargo nextest run --all-targets --locked "$@"; \
     else \
-        cargo test --all-targets --locked {{args}}; \
+        cargo test --all-targets --locked "$@"; \
     fi
 
 # Run the lean (--no-default-features) test suite.
+[positional-arguments]
 test-lean *args:
     @if command -v cargo-nextest >/dev/null 2>&1; then \
-        cargo nextest run --all-targets --no-default-features --locked {{args}}; \
+        cargo nextest run --all-targets --no-default-features --locked "$@"; \
     else \
-        cargo test --all-targets --no-default-features --locked {{args}}; \
+        cargo test --all-targets --no-default-features --locked "$@"; \
     fi
 
 # Assert the lean build pulls none of tokio, axum, or tower as normal deps.
