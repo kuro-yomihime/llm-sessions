@@ -535,11 +535,7 @@ fn remote_listing_sql_round_trips_every_sql_source() {
             .iter()
             .find_map(|query| conn.prepare(query).ok())
             .expect("a REMOTE_LIST_SQL alternative parses");
-        let columns: Vec<String> = statement
-            .column_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
         let mut rows = statement.query([]).expect("REMOTE_LIST_SQL runs");
         let mut records = String::new();
         while let Some(row) = rows.next().expect("read remote listing row") {

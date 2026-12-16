@@ -334,7 +334,7 @@ async fn post_message(
     if message.is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "message is empty"));
     }
-    let session = resolve(&app, &id, origin.as_deref(), source).await?;
+    let session = resolve(&app, &id, origin.as_deref(), source, true).await?;
     // Routing re-proves ownership now, against the kernel and the disk:
     // the poller's scan is a tick old, and a message must never resume a
     // session a live agent opened since — its own transcript or a
@@ -504,7 +504,13 @@ mod tests {
         let (_, stopped) = watch::channel(false);
         let deliveries = allow.then(|| Arc::new(Deliveries::default()));
         let app = Arc::new(App {
-            token: Some(TOKEN.into()),
+            auth: super::super::auth::AuthMode::Enforced {
+                token: Some(TOKEN.into()),
+            },
+            keys: Arc::new(crate::storage::keys::WatchedKeys::static_store(
+                crate::storage::keys::KeyStore::default(),
+            )),
+            audit: Arc::new(super::super::audit::AuditLog::disabled()),
             host: "golden".into(),
             home: PathBuf::from("/nonexistent-home"),
             adapters: vec![Box::new(store)],
