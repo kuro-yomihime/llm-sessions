@@ -1,3 +1,4 @@
+pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod copilot;
@@ -12,6 +13,7 @@ pub mod opencode;
 pub(crate) mod opencode_schema;
 pub(crate) mod opencode_v2;
 pub mod remote;
+pub mod t3;
 
 use std::fs::File;
 use std::io::Read;
@@ -165,6 +167,7 @@ pub fn all(home: &Path) -> Vec<Box<dyn Source>> {
                 SourceId::Goose => Box::new(goose::Goose::new(home)),
                 SourceId::Cursor => Box::new(cursor::Cursor::new(home)),
                 SourceId::Gemini => Box::new(gemini::Gemini::new(home)),
+                SourceId::Agy => Box::new(agy::Agy::new(home)),
                 SourceId::Hermes => Box::new(hermes::Hermes::new(home)),
                 SourceId::OpenClaw => Box::new(openclaw::OpenClaw::new(home)),
             }

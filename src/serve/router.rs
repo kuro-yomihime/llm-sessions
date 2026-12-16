@@ -1073,7 +1073,6 @@ mod tests {
         harness_with(Some(TOKEN.into()), &[])
     }
 
-    /// `--no-auth` mode: the branch where a wrong `Host` is the whole attack.
     fn no_auth_harness() -> Harness {
         harness_with(None, &[])
     }
@@ -1219,9 +1218,7 @@ mod tests {
         assert!(past.is_client_error() && past != StatusCode::UNAUTHORIZED);
     }
 
-    /// `--no-auth` on loopback is still reachable from any web page through
-    /// DNS rebinding or cross-site WebSocket connects; both need the
-    /// attacker's name in `Host`. Only loopback names get answers.
+    /// DNS rebinding puts the attacker's name in `Host`.
     #[tokio::test]
     async fn no_auth_answers_only_loopback_host_headers() {
         let Harness { app, .. } = no_auth_harness();
@@ -1683,6 +1680,59 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(opened.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_auth_stream_requires_same_origin_when_present() {
+        use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+
+        let Harness {
+            app,
+            tx: _tx,
+            _stop,
+            ..
+        } = no_auth_harness();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, router(app)).into_future());
+
+        let url = format!("ws://{address}/v1/stream");
+        let same = format!("http://{address}");
+        let connect = async |origins: &[&str]| {
+            let mut request = url.as_str().into_client_request().unwrap();
+            for origin in origins {
+                request
+                    .headers_mut()
+                    .append(header::ORIGIN, origin.parse().unwrap());
+            }
+            tokio_tungstenite::connect_async(request).await
+        };
+        for origin in [
+            "https://foreign.example",
+            "null",
+            "",
+            "not an origin",
+            "http://127.0.0.1:1",
+            &format!("http://localhost:{}", address.port()),
+            &format!("https://{address}"),
+            &format!("{same}/"),
+            &format!("{same}:80"),
+            &format!("{same}?query"),
+            &format!("http://user@{address}"),
+        ] {
+            assert!(
+                matches!(connect(&[origin]).await, Err(Error::Http(r)) if r.status() == StatusCode::FORBIDDEN),
+                "{origin:?}"
+            );
+        }
+        assert!(
+            matches!(connect(&[&same, "null"]).await, Err(Error::Http(r)) if r.status() == StatusCode::FORBIDDEN)
+        );
+        for origins in [&[][..], &[same.as_str()][..]] {
+            let (mut socket, _) = connect(origins).await.unwrap();
+            let frame = socket.next().await.unwrap().unwrap();
+            assert!(frame.to_text().unwrap().contains("snapshot"));
+        }
     }
 
     #[tokio::test]

@@ -58,12 +58,28 @@ CLI/TUI.
 | Goose | `~/.local/share/goose/sessions/*.jsonl` + `projects.json` |
 | Cursor CLI | `~/.cursor/projects/*/agent-transcripts/**/*.jsonl` |
 | Gemini CLI | `~/.gemini/tmp/<hash>/chats/*.json` |
+| Antigravity CLI (`agy`) | `~/.gemini/antigravity-cli/` and T3's isolated `antigravity-acp` stores |
 | Hermes | `~/.hermes/state.db` |
 | OpenClaw | `~/.openclaw/agents/*/sessions/*.jsonl` + `sessions.json` |
 
 Missing agents are skipped; a failing source shows a status-bar warning.
 Warnings you have already seen can be silenced (see [Warnings](#warnings)).
-Not supported: Cursor GUI, Antigravity, Devin.
+Not supported: Cursor GUI, Antigravity GUI, Devin.
+
+`source:agy` reads the CLI 1.5 SQLite summary index and opens individual
+`conversations/<uuid>.db` files on demand. The first local workspace URI
+identifies the project. Text, tool calls and generic text results are supported;
+other step types show metadata only. Missing bodies and legacy `.pb` files
+cannot be opened. Gemini CLI history is separate.
+
+Set `LLMS_T3=1` to include configured Antigravity profiles in scans, for example
+`LLMS_T3=1 llm-sessions list -q source:agy`. Disabled instances are skipped.
+This also includes those profiles in `serve` and `index` when set for those commands.
+Profiles use `uuid@sha256` IDs, including parent links, and the T3 instance
+ID labels each row. ACP sessions
+are browse-only: `agy --conversation` cannot select ACP's application directory.
+Shell-only SSH peers can list the native index; install `llm-sessions` on the
+peer to read transcripts or discover T3 profiles. Remote agy writes are refused.
 
 ## Commands
 
@@ -82,11 +98,17 @@ llm-sessions serve --token <t>   # HTTP/WebSocket API; --allow-insert also takes
 llm-sessions keys                # scoped API keys: create|revoke|remove (api-keys.json)
 llm-sessions hosts               # remote hosts, pinned origins, transports (--json)
 llm-sessions sources             # this machine's stores and scan costs (--json)
+llm-sessions sources --t3        # T3 Code provider instances (--json)
 llm-sessions doctor              # diagnostics (--json)
 llm-sessions warnings            # silenced warnings; silence|unsilence <text>
 llm-sessions completions bash
 llm-sessions man
 ```
+
+`sources --t3` lists configured T3 Code instances and their enabled state
+from `$T3CODE_HOME/userdata/settings.json` (default `~/.t3/userdata/settings.json`).
+It reports existing Antigravity ACP directories separately for each profile.
+Discovery does not run providers, import conversations or change the normal scan.
 
 `--read-only` blocks every write: archiving, indexing, host edits, origin init,
 bookmarks, sending messages, tmux focus.
@@ -138,6 +160,11 @@ on every write (30 min overall timeout). One writer per conversation:
   Without an API binding, the existing idle-only CLI path remains; attached
   native sessions are refused (use `J`).
 - **OpenCode**: sends via the live client's loopback server, else `opencode run --session <id>`.
+- **Antigravity CLI**: local, idle native conversations only. Resume uses
+  `agy --conversation`; insertion adds `--disable-slash-commands` and a single
+  `--print` argument. An open conversation database identifies a live session;
+  cwd alone cannot distinguish profiles. Any detected agy process blocks
+  headless insertion because a session can remain in memory without an open file.
 
 SSH sessions work too, including SSH-only multi-hop routes. No remote
 `llm-sessions` binary is required for sending. Discovery retains the exact OMP
@@ -324,6 +351,8 @@ llm-sessions keys revoke <id>    # takes effect immediately without restarting s
   agent's answer; until then it stays `pending`. A second message to a
   session whose delivery is still pending gets `409`.
 - Token (≥16 chars) or an active scoped API key required. `--no-auth` works on loopback only.
+  Under `--no-auth`, `/v1/stream` accepts only same-origin browser connections,
+  regardless of `--cors-origin`. Clients without an `Origin` header still work.
 - Scoped keys (`llm-sessions keys`) are read-only by construction: they are
   checked per-request (`401` missing/invalid/revoked/expired, `403` wrong scope)
   and never reach `--allow-insert` or `/v1/federation/*`. HTTP revocation takes

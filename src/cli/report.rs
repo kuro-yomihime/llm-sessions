@@ -21,8 +21,8 @@ use super::{Liveliness, Loaded, emit, parse_since, scan_all};
 pub(super) fn digest(home: &Path, args: &DigestArgs) -> Result<()> {
     let Loaded { scan, .. } = scan_all(home, Liveliness::Skip);
     let since = parse_since(&args.since)?;
-    let index = Index::open(&Index::default_path(home))?;
-    let groups = digest::build(&index, &scan.sessions, since)?;
+    let index = Index::open_read_only_if_present(&Index::default_path(home))?;
+    let groups = digest::build(index.as_ref(), &scan.sessions, since)?;
 
     if args.json {
         let payload: Vec<_> = groups
@@ -85,8 +85,8 @@ pub(super) fn usage(home: &Path, args: &UsageArgs) -> Result<()> {
     let since = args.since.as_deref().map(parse_since).transpose()?;
 
     let Loaded { scan, .. } = scan_all(home, Liveliness::Skip);
-    let index = Index::open(&Index::default_path(home))?;
-    let mut rows = usage::report(&index, &scan.sessions, args.by, since)?;
+    let index = Index::open_read_only_if_present(&Index::default_path(home))?;
+    let mut rows = usage::report(index.as_ref(), &scan.sessions, args.by, since)?;
     if args.limit > 0 {
         rows.truncate(args.limit);
     }

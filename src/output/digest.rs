@@ -30,11 +30,14 @@ pub struct Entry {
 /// use their tier-1 title as a fast fallback; this function never parses a
 /// session body.
 pub fn build(
-    index: &Index,
+    index: Option<&Index>,
     sessions: &[SessionSummary],
     since: OffsetDateTime,
 ) -> Result<Vec<(Option<PathBuf>, Vec<Entry>)>> {
-    let cached = index.digest_data()?;
+    let cached = index
+        .map(Index::digest_data)
+        .transpose()?
+        .unwrap_or_default();
     let mut groups: HashMap<Option<PathBuf>, Vec<Entry>> = HashMap::new();
 
     for session in sessions.iter().filter(|session| session.updated >= since) {
@@ -95,11 +98,9 @@ mod tests {
 
     #[test]
     fn unindexed_session_uses_its_title_without_opening_a_body() {
-        let dir = tempfile::tempdir().unwrap();
-        let index = Index::open(&dir.path().join("index.db")).unwrap();
         let session = session("not-indexed", OffsetDateTime::UNIX_EPOCH);
 
-        let digest = build(&index, &[session], OffsetDateTime::UNIX_EPOCH).unwrap();
+        let digest = build(None, &[session], OffsetDateTime::UNIX_EPOCH).unwrap();
 
         assert_eq!(digest.len(), 1);
         assert_eq!(digest[0].1[0].prompt.as_deref(), Some("tier-one title"));

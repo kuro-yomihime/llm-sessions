@@ -9,6 +9,7 @@ mod keys;
 mod list;
 mod report;
 mod session;
+mod t3;
 mod top;
 mod tui;
 mod warnings;
@@ -36,7 +37,8 @@ pub fn run() -> Result<()> {
         && !matches!(
             &cli.command,
             Some(
-                Command::Federation { .. }
+                Command::Sources(args::SourcesArgs { t3: true, .. })
+                    | Command::Federation { .. }
                     | Command::Origin { .. }
                     | Command::Completions(_)
                     | Command::Man
@@ -66,6 +68,7 @@ pub fn run() -> Result<()> {
         }
         Some(Command::Workspaces(args)) => list::workspaces(&home, &args),
         Some(Command::Show(args)) => session::show(&home, &args),
+        Some(Command::Sources(args)) if args.t3 => t3::discover(&home, args.json),
         Some(Command::Sources(args)) => hosts::sources(&home, args.json),
         Some(Command::Hosts(args)) => match args.command {
             None => hosts::list(&home, args.json),
@@ -93,7 +96,9 @@ pub fn run() -> Result<()> {
                 hosts::refresh(&home, name.as_deref(), init)
             }
         },
-        Some(Command::Index(args)) if cli.read_only && !args.stats => {
+        Some(Command::Index(args))
+            if cli.read_only && (!args.stats || args.rebuild || args.vacuum) =>
+        {
             Err(Error::ReadOnly { what: "indexing" })
         }
         Some(Command::Index(args)) => index::build(&home, &args),
