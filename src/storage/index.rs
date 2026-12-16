@@ -14,7 +14,7 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use time::OffsetDateTime;
 
-use crate::error::{Result, io, sql};
+use crate::error::{Error, Result, io, sql};
 use crate::model::{Locator, SessionSummary, SourceId, Transcript, Usage};
 use crate::source::Source;
 
@@ -178,6 +178,45 @@ impl Index {
             path: path.to_path_buf(),
             conn,
         })
+    }
+
+    /// Open an existing cache database without creating directories, creating a
+    /// file, or migrating its schema.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(Error::Io {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::new(std::io::ErrorKind::NotFound, "no index"),
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::Io {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::new(std::io::ErrorKind::NotFound, "no index"),
+                });
+            }
+            Err(error) => return Err(io(path)(error)),
+        }
+        let (conn, _stale) = crate::storage::sqlite::open(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            conn,
+        })
+    }
+
+    /// Open an existing cache database read-only, returning `Ok(None)` when no
+    /// index file exists yet. Other failures (permissions, corruption) still
+    /// surface as errors.
+    pub fn open_read_only_if_present(path: &Path) -> Result<Option<Self>> {
+        match Self::open_read_only(path) {
+            Ok(index) => Ok(Some(index)),
+            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Reindex only sessions whose freshness key changed, then drop vanished sessions.
@@ -407,18 +446,77 @@ impl Index {
             .collect()
     }
 
-    /// Cached per-session usage for sessions tier 1 cannot price.
-    pub fn usage(&self) -> Result<UsageCache> {
+    /// Every `(source, session_id)` whose indexed body matches `query`.
+    ///
+    /// Unlike [`Index::search`], this skips ranking, snippet extraction, and
+    /// row limits so callers combining `body:` with metadata filters never
+    /// lose matches past a fixed cap.
+    pub fn search_keys(&self, query: &str) -> Result<HashSet<(SourceId, String)>> {
+        let Some(expression) = match_expression(query) else {
+            return Ok(HashSet::new());
+        };
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT source, session_id, tokens_input, tokens_output, cost
-                 FROM docs
-                 WHERE tokens_input IS NOT NULL
-                    OR tokens_output IS NOT NULL
-                    OR cost IS NOT NULL",
+                "SELECT docs.source, docs.session_id
+                 FROM body
+                 JOIN docs ON docs.rowid = body.rowid
+                 WHERE body MATCH ?1",
             )
             .map_err(sql(&self.path))?;
+        let rows = stmt
+            .query_map(params![expression], |row| {
+                let source_name: String = row.get(0)?;
+                let source =
+                    SourceId::parse(&source_name).ok_or_else(|| invalid_index_value("source"))?;
+                Ok((source, row.get::<_, String>(1)?))
+            })
+            .map_err(sql(&self.path))?;
+        let mut keys = HashSet::new();
+        for row in rows {
+            keys.insert(row.map_err(sql(&self.path))?);
+        }
+        Ok(keys)
+    }
+
+    /// Cached per-session usage for sessions tier 1 cannot price.
+    pub fn usage(&self) -> Result<UsageCache> {
+        let columns = self.docs_columns()?;
+        let query = if columns.is_empty() {
+            "SELECT source, session_id, tokens_input, tokens_output, cost
+             FROM docs
+             WHERE tokens_input IS NOT NULL
+                OR tokens_output IS NOT NULL
+                OR cost IS NOT NULL"
+                .to_owned()
+        } else {
+            let has_input = columns.contains("tokens_input");
+            let has_output = columns.contains("tokens_output");
+            let has_cost = columns.contains("cost");
+            if !has_input && !has_output && !has_cost {
+                return Ok(UsageCache::default());
+            }
+            let input_expr = if has_input { "tokens_input" } else { "NULL" };
+            let output_expr = if has_output { "tokens_output" } else { "NULL" };
+            let cost_expr = if has_cost { "cost" } else { "NULL" };
+            let mut predicates = Vec::new();
+            if has_input {
+                predicates.push("tokens_input IS NOT NULL");
+            }
+            if has_output {
+                predicates.push("tokens_output IS NOT NULL");
+            }
+            if has_cost {
+                predicates.push("cost IS NOT NULL");
+            }
+            format!(
+                "SELECT source, session_id, {input_expr}, {output_expr}, {cost_expr}
+                 FROM docs
+                 WHERE {}",
+                predicates.join(" OR ")
+            )
+        };
+        let mut stmt = self.conn.prepare(&query).map_err(sql(&self.path))?;
         let rows = stmt
             .query_map([], |row| {
                 let source_name: String = row.get(0)?;
@@ -453,6 +551,10 @@ impl Index {
     pub fn model_usage_per_session(
         &self,
     ) -> Result<HashMap<(SourceId, String), BTreeMap<String, Usage>>> {
+        let columns = self.docs_columns()?;
+        if !columns.is_empty() && !columns.contains("model_usage") {
+            return Ok(HashMap::new());
+        }
         let mut stmt = self
             .conn
             .prepare("SELECT source, session_id, model_usage FROM docs")
@@ -476,18 +578,54 @@ impl Index {
 
     /// Total spend and tokens per workspace, for the workspace pane.
     pub fn usage_by_workspace(&self) -> Result<HashMap<PathBuf, Usage>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT workspace, SUM(tokens_input), SUM(tokens_output), SUM(cost)
+        let columns = self.docs_columns()?;
+        let query = if columns.is_empty() {
+            "SELECT workspace, SUM(tokens_input), SUM(tokens_output), SUM(cost)
+             FROM docs
+             WHERE workspace IS NOT NULL
+               AND (tokens_input IS NOT NULL
+                    OR tokens_output IS NOT NULL
+                    OR cost IS NOT NULL)
+             GROUP BY workspace"
+                .to_owned()
+        } else {
+            let has_input = columns.contains("tokens_input");
+            let has_output = columns.contains("tokens_output");
+            let has_cost = columns.contains("cost");
+            if !has_input && !has_output && !has_cost {
+                return Ok(HashMap::new());
+            }
+            let input_expr = if has_input {
+                "SUM(tokens_input)"
+            } else {
+                "NULL"
+            };
+            let output_expr = if has_output {
+                "SUM(tokens_output)"
+            } else {
+                "NULL"
+            };
+            let cost_expr = if has_cost { "SUM(cost)" } else { "NULL" };
+            let mut predicates = Vec::new();
+            if has_input {
+                predicates.push("tokens_input IS NOT NULL");
+            }
+            if has_output {
+                predicates.push("tokens_output IS NOT NULL");
+            }
+            if has_cost {
+                predicates.push("cost IS NOT NULL");
+            }
+            format!(
+                "SELECT workspace, {input_expr}, {output_expr}, {cost_expr}
                  FROM docs
                  WHERE workspace IS NOT NULL
-                   AND (tokens_input IS NOT NULL
-                        OR tokens_output IS NOT NULL
-                        OR cost IS NOT NULL)
+                   AND ({})
                  GROUP BY workspace",
+                predicates.join(" OR ")
             )
-            .map_err(sql(&self.path))?;
+        };
+        let mut stmt = self.conn.prepare(&query).map_err(sql(&self.path))?;
         let rows = stmt
             .query_map([], |row| {
                 let workspace: String = row.get(0)?;
@@ -508,13 +646,45 @@ impl Index {
     /// Read indexed prompt and usage fields in one query. Digest callers use
     /// this rather than parsing transcript bodies, so the command stays fast.
     pub(crate) fn digest_data(&self) -> Result<CachedDigest> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT source, session_id, first_prompt, tokens_input, tokens_output, cost
-                 FROM docs",
+        let columns = self.docs_columns()?;
+        let query = if columns.is_empty() {
+            "SELECT source, session_id, first_prompt, tokens_input, tokens_output, cost
+             FROM docs"
+                .to_owned()
+        } else {
+            let prompt_expr = if columns.contains("first_prompt") {
+                "first_prompt"
+            } else {
+                "NULL"
+            };
+            let input_expr = if columns.contains("tokens_input") {
+                "tokens_input"
+            } else {
+                "NULL"
+            };
+            let output_expr = if columns.contains("tokens_output") {
+                "tokens_output"
+            } else {
+                "NULL"
+            };
+            let cost_expr = if columns.contains("cost") {
+                "cost"
+            } else {
+                "NULL"
+            };
+            if prompt_expr == "NULL"
+                && input_expr == "NULL"
+                && output_expr == "NULL"
+                && cost_expr == "NULL"
+            {
+                return Ok(CachedDigest::default());
+            }
+            format!(
+                "SELECT source, session_id, {prompt_expr}, {input_expr}, {output_expr}, {cost_expr}
+                 FROM docs"
             )
-            .map_err(sql(&self.path))?;
+        };
+        let mut stmt = self.conn.prepare(&query).map_err(sql(&self.path))?;
         let rows = stmt
             .query_map([], |row| {
                 let source_name: String = row.get(0)?;
@@ -545,6 +715,21 @@ impl Index {
             }
         }
         Ok(data)
+    }
+
+    fn docs_columns(&self) -> Result<HashSet<String>> {
+        let mut present = HashSet::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM pragma_table_info('docs')")
+            .map_err(sql(&self.path))?;
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sql(&self.path))?;
+        for column in columns {
+            present.insert(column.map_err(sql(&self.path))?);
+        }
+        Ok(present)
     }
 
     /// Freshness key of an existing row, plus whether its body-derived
@@ -1449,7 +1634,8 @@ mod tests {
         });
         let sessions = vec![local, remote];
         let digest =
-            crate::output::digest::build(&index, &sessions, OffsetDateTime::UNIX_EPOCH).unwrap();
+            crate::output::digest::build(Some(&index), &sessions, OffsetDateTime::UNIX_EPOCH)
+                .unwrap();
         let entries = &digest[0].1;
         let local_entry = entries
             .iter()
@@ -1465,7 +1651,7 @@ mod tests {
         assert_eq!(remote_entry.usage, None);
 
         let rows = crate::output::usage::report(
-            &index,
+            Some(&index),
             &sessions,
             crate::output::usage::Axis::Model,
             None,
@@ -1480,5 +1666,206 @@ mod tests {
         assert_eq!(remote_row.sessions, 1);
         assert_eq!(remote_row.priced, 0);
         assert!(remote_row.usage.is_zero());
+    }
+
+    struct RestorePermissions(Vec<(PathBuf, std::fs::Permissions)>);
+
+    impl RestorePermissions {
+        fn lock(&mut self, path: &Path, mode: u32) {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let original = std::fs::metadata(path).unwrap().permissions();
+            self.0.push((path.to_path_buf(), original));
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            for (path, permissions) in self.0.drain(..).rev() {
+                let _ = std::fs::set_permissions(path, permissions);
+            }
+        }
+    }
+
+    #[test]
+    fn open_read_only_missing_path_returns_not_found_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_dir = dir.path().join("missing");
+        let path = missing_dir.join("index.db");
+
+        let error = Index::open_read_only(&path).err().unwrap();
+        assert!(matches!(
+            error,
+            Error::Io { path: ref err_path, ref source }
+                if err_path == &path && source.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(!missing_dir.exists());
+        assert!(!path.exists());
+
+        assert!(Index::open_read_only_if_present(&path).unwrap().is_none());
+        assert!(!missing_dir.exists());
+
+        // Existing corrupt files still surface as errors rather than missing.
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        std::fs::write(&path, b"not a sqlite database").unwrap();
+        assert!(matches!(
+            Index::open_read_only_if_present(&path),
+            Err(Error::Sqlite { .. })
+        ));
+    }
+
+    #[test]
+    fn open_read_only_reads_legacy_database_without_migrating_even_when_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let path = cache_dir.join("index.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE docs (
+                source TEXT NOT NULL, session_id TEXT NOT NULL, locator_kind TEXT NOT NULL,
+                locator_path TEXT NOT NULL, locator_id TEXT, freshness TEXT NOT NULL,
+                title TEXT, workspace TEXT, updated INTEGER NOT NULL,
+                UNIQUE (source, session_id)
+             );
+             CREATE VIRTUAL TABLE body USING fts5(text);
+             INSERT INTO docs VALUES ('omp', 's', 'row', 'fixture.db', 's',
+                 'row:0', 'legacy', '/workspace', 0);
+             INSERT INTO body(rowid, text) VALUES (1, 'preserved needle');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut guard = RestorePermissions(Vec::new());
+        guard.lock(&path, 0o444);
+        guard.lock(&cache_dir, 0o555);
+
+        let index = Index::open_read_only(&path).unwrap();
+        assert_eq!(index.stats().unwrap().docs, 1);
+        assert_eq!(index.search("preserved", 10).unwrap()[0].session_id, "s");
+        assert_eq!(
+            index.search_where("preserved", 10, |_, _| true).unwrap()[0].session_id,
+            "s"
+        );
+        assert_eq!(
+            index.search_keys("preserved").unwrap(),
+            HashSet::from([(SourceId::Omp, "s".to_owned())])
+        );
+        assert!(index.usage().unwrap().by_source.is_empty());
+        assert!(index.usage_by_workspace().unwrap().is_empty());
+        assert!(index.model_usage_per_session().unwrap().is_empty());
+        assert!(index.usage_by_model().unwrap().is_empty());
+        let digest = index.digest_data().unwrap();
+        assert!(digest.prompts.is_empty());
+        assert!(digest.usage.by_source.is_empty());
+
+        let columns = index.docs_columns().unwrap();
+        assert_eq!(columns.len(), 9);
+        assert!(!columns.contains("tokens_input"));
+        assert!(!columns.contains("first_prompt"));
+        assert!(!columns.contains("model_usage"));
+    }
+
+    #[test]
+    fn open_read_only_reads_wal_database_in_read_only_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let path = cache_dir.join("index.db");
+        {
+            let mut index = Index::open(&path).unwrap();
+            index
+                .conn
+                .pragma_update(None, "journal_mode", "wal")
+                .unwrap();
+            let sources = vec![source(SourceId::OpenCode, &[("one", "wal needle")])];
+            let mut indexed = session(SourceId::OpenCode, "one", OffsetDateTime::UNIX_EPOCH);
+            indexed.usage = Some(Usage {
+                input: 4,
+                output: 6,
+                cost: 0.25,
+            });
+            index.refresh(&[indexed], &sources).unwrap();
+        }
+
+        let mut guard = RestorePermissions(Vec::new());
+        guard.lock(&path, 0o444);
+        guard.lock(&cache_dir, 0o555);
+
+        let index = Index::open_read_only(&path).unwrap();
+        assert_eq!(index.stats().unwrap().docs, 1);
+        assert_eq!(
+            index.search_keys("needle").unwrap(),
+            HashSet::from([(SourceId::OpenCode, "one".to_owned())])
+        );
+        assert_eq!(
+            index.usage().unwrap().get(SourceId::OpenCode, "one"),
+            Some(Usage {
+                input: 4,
+                output: 6,
+                cost: 0.25,
+            })
+        );
+    }
+
+    #[test]
+    fn search_keys_returns_all_matches_beyond_5000_while_search_preserves_ranking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        {
+            let mut index = Index::open(&path).unwrap();
+            let tx = index.conn.transaction().unwrap();
+            {
+                let mut insert_doc = tx
+                    .prepare(
+                        "INSERT INTO docs (
+                            source, session_id, locator_kind, locator_path, locator_id,
+                            freshness, title, workspace, updated, turns, model_usage,
+                            body_truncated, reader_version
+                         ) VALUES (
+                            ?1, ?2, 'row', 'fixture.db', ?2, 'row:0', ?2, '/workspace', 0, 1,
+                            '{}', 0, ?3
+                         )",
+                    )
+                    .unwrap();
+                let mut insert_body = tx
+                    .prepare("INSERT INTO body (rowid, text) VALUES (?1, ?2)")
+                    .unwrap();
+                for i in 0..5000 {
+                    let id = format!("omp-{i:04}");
+                    insert_doc
+                        .execute(params!["omp", id, READER_VERSION])
+                        .unwrap();
+                    let rowid = tx.last_insert_rowid();
+                    insert_body
+                        .execute(params![rowid, "commonneedle commonneedle commonneedle"])
+                        .unwrap();
+                }
+                insert_doc
+                    .execute(params!["codex", "codex-5001", READER_VERSION])
+                    .unwrap();
+                let rowid = tx.last_insert_rowid();
+                let diluted = format!("commonneedle {}", "filler ".repeat(120));
+                insert_body.execute(params![rowid, diluted]).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let index = Index::open_read_only(&path).unwrap();
+        let ranked = index.search("commonneedle", 5000).unwrap();
+        assert_eq!(ranked.len(), 5000);
+        assert!(ranked[0].snippet.contains("[commonneedle]"));
+        assert!(
+            ranked.iter().all(|hit| hit.session_id != "codex-5001"),
+            "the diluted 5001st hit should rank below the 5000-row snippet cap"
+        );
+
+        let keys = index.search_keys("commonneedle").unwrap();
+        assert_eq!(keys.len(), 5001);
+        assert!(keys.contains(&(SourceId::Codex, "codex-5001".to_owned())));
+        assert!(index.search_keys("").unwrap().is_empty());
+        assert!(index.search_keys("---").unwrap().is_empty());
+        assert_eq!(index.search_keys("\"commonneedle").unwrap().len(), 5001);
     }
 }

@@ -46,13 +46,16 @@ pub struct Row {
 /// Aggregate tier-1 usage, falling back to the body-derived index cache.
 /// Sessions without accounting count toward `sessions`, but not `priced`.
 pub fn report(
-    index: &Index,
+    index: Option<&Index>,
     sessions: &[SessionSummary],
     axis: Axis,
     since: Option<OffsetDateTime>,
 ) -> Result<Vec<Row>> {
-    let cached_usage = index.usage()?;
-    let cached_models = index.model_usage_per_session()?;
+    let cached_usage = index.map(Index::usage).transpose()?.unwrap_or_default();
+    let cached_models = index
+        .map(Index::model_usage_per_session)
+        .transpose()?
+        .unwrap_or_default();
     let mut rows = HashMap::new();
 
     for session in sessions
@@ -166,10 +169,8 @@ mod tests {
 
     #[test]
     fn tier_one_usage_is_reported_when_the_session_is_not_indexed() {
-        let dir = tempfile::tempdir().unwrap();
-        let index = Index::open(&dir.path().join("index.db")).unwrap();
         let rows = report(
-            &index,
+            None,
             &[session(
                 "outside-index",
                 Some(Usage {
@@ -192,10 +193,8 @@ mod tests {
 
     #[test]
     fn unpriced_session_is_counted_without_becoming_recorded_zero_cost() {
-        let dir = tempfile::tempdir().unwrap();
-        let index = Index::open(&dir.path().join("index.db")).unwrap();
         let rows = report(
-            &index,
+            None,
             &[
                 session("priced", Some(Usage::default())),
                 session("unknown", None),

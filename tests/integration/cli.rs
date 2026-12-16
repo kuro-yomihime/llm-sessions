@@ -194,3 +194,230 @@ fn hosts_and_sources_report_separately_with_pins() {
             .all(|store| store.get("destination").is_none())
     );
 }
+
+struct RestorePermissions(Vec<(std::path::PathBuf, fs::Permissions)>);
+
+impl RestorePermissions {
+    fn lock(&mut self, path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let original = fs::metadata(path).unwrap().permissions();
+        self.0.push((path.to_path_buf(), original));
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+impl Drop for RestorePermissions {
+    fn drop(&mut self) {
+        for (path, permissions) in self.0.drain(..).rev() {
+            let _ = fs::set_permissions(path, permissions);
+        }
+    }
+}
+
+#[test]
+fn fresh_home_read_commands_never_create_index_and_preserve_missing_index_errors() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    omp_session(home, "fresh-one", "needle in a fresh home");
+
+    let cache_dir = home.join(".cache/llm-sessions");
+    let index_path = cache_dir.join("index.db");
+
+    // Read-only browsing and report commands succeed without creating index.db.
+    for args in [
+        &["list", "--json"][..],
+        &["--read-only", "list", "--json"],
+        &["workspaces", "--json"],
+        &["--read-only", "workspaces", "--json"],
+        &["digest", "--since", "3650d", "--json"],
+        &["--read-only", "digest", "--since", "3650d", "--json"],
+        &["usage", "--json"],
+        &["--read-only", "usage", "--json"],
+        &["doctor", "--json"],
+        &["--read-only", "doctor", "--json"],
+    ] {
+        let stdout = ok(home, args);
+        assert!(!stdout.trim().is_empty(), "{args:?}");
+        assert!(!cache_dir.exists(), "{args:?} created cache dir");
+        assert!(!index_path.exists(), "{args:?} created index.db");
+    }
+
+    // `list -q body:` reports missing index on stderr and returns empty list without creating index.db.
+    for args in [
+        &["list", "--json", "-q", "body:needle"][..],
+        &["--read-only", "list", "--json", "-q", "body:needle"],
+    ] {
+        let output = run(home, args);
+        assert!(output.status.success(), "{args:?}");
+        let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(rows.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("no index") && stderr.contains("llm-sessions index"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!cache_dir.exists(), "{args:?} created cache dir");
+    }
+
+    // Explicit index reads fail with missing-index errors and create nothing.
+    for args in [
+        &["search", "needle"][..],
+        &["--read-only", "search", "needle"],
+        &["search", "needle", "--json"],
+        &["index", "--stats"],
+        &["--read-only", "index", "--stats"],
+    ] {
+        let output = run(home, args);
+        assert!(!output.status.success(), "{args:?} unexpectedly succeeded");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("no index"), "{args:?}: {stderr}");
+        assert!(!cache_dir.exists(), "{args:?} created cache dir");
+    }
+
+    // `--read-only` still refuses destructive index flags even alongside `--stats`.
+    let output = run(home, &["--read-only", "index", "--stats", "--rebuild"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--read-only refuses indexing"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!cache_dir.exists());
+}
+
+#[test]
+fn read_only_index_and_legacy_schema_work_without_mutation() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    omp_session(home, "legacy-one", "preserved needle in session");
+
+    let cache_dir = home.join(".cache/llm-sessions");
+    let index_path = cache_dir.join("index.db");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let conn = rusqlite::Connection::open(&index_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE docs (
+            source TEXT NOT NULL, session_id TEXT NOT NULL, locator_kind TEXT NOT NULL,
+            locator_path TEXT NOT NULL, locator_id TEXT, freshness TEXT NOT NULL,
+            title TEXT, workspace TEXT, updated INTEGER NOT NULL,
+            UNIQUE (source, session_id)
+         );
+         CREATE VIRTUAL TABLE body USING fts5(text);
+         INSERT INTO docs VALUES ('omp', 'legacy-one', 'file',
+             'legacy-one.jsonl', NULL, 'file:0:0', 'Session legacy-one', '/workspace', 1767225600);
+         INSERT INTO body(rowid, text) VALUES (1, 'preserved needle in session');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut guard = RestorePermissions(Vec::new());
+    guard.lock(&index_path, 0o444);
+    guard.lock(&cache_dir, 0o555);
+
+    let listed: Vec<Value> = serde_json::from_str(&ok(
+        home,
+        &["--read-only", "list", "--json", "-q", "body:preserved"],
+    ))
+    .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"], "legacy-one");
+
+    assert_eq!(
+        hit_ids(&ok(home, &["--read-only", "search", "preserved", "--json"])),
+        ["legacy-one"]
+    );
+    let stats = ok(home, &["--read-only", "index", "--stats"]);
+    assert!(stats.contains("1 document(s)"), "{stats}");
+    let digest: Vec<Value> = serde_json::from_str(&ok(
+        home,
+        &["--read-only", "digest", "--since", "3650d", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(digest.len(), 1);
+    let usage: Vec<Value> =
+        serde_json::from_str(&ok(home, &["--read-only", "usage", "--json"])).unwrap();
+    assert_eq!(usage.len(), 1);
+
+    drop(guard);
+    let conn = rusqlite::Connection::open(&index_path).unwrap();
+    let columns: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('docs')")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(columns.len(), 9, "read paths must not migrate legacy docs");
+}
+
+#[test]
+fn list_body_query_with_metadata_filter_finds_5001st_hit_while_search_stays_ranked() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    omp_session(home, "high-rank", "commonneedle commonneedle commonneedle");
+    let diluted = format!("commonneedle {}", "filler ".repeat(120));
+    omp_session(home, "target-5001", &diluted);
+    ok(home, &["index"]);
+
+    let index_path = home.join(".cache/llm-sessions/index.db");
+    let mut conn = rusqlite::Connection::open(&index_path).unwrap();
+    let tx = conn.transaction().unwrap();
+    {
+        let mut insert_doc = tx
+            .prepare(
+                "INSERT INTO docs (
+                    source, session_id, locator_kind, locator_path, locator_id,
+                    freshness, title, workspace, updated, turns, model_usage,
+                    body_truncated, reader_version
+                 ) VALUES (
+                    'omp', ?1, 'row', 'fixture.db', ?1, 'row:0', ?1, '/workspace', 1767225600, 1,
+                    '{}', 0, 2
+                 )",
+            )
+            .unwrap();
+        let mut insert_body = tx
+            .prepare("INSERT INTO body (rowid, text) VALUES (?1, ?2)")
+            .unwrap();
+        for i in 0..5000 {
+            let id = format!("pad-{i:04}");
+            insert_doc.execute(rusqlite::params![id]).unwrap();
+            let rowid = tx.last_insert_rowid();
+            insert_body
+                .execute(rusqlite::params![
+                    rowid,
+                    "commonneedle commonneedle commonneedle"
+                ])
+                .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    drop(conn);
+
+    // Metadata filter + body: must still find the 5001st low-ranked session.
+    let listed: Vec<Value> = serde_json::from_str(&ok(
+        home,
+        &["list", "--json", "-q", "body:commonneedle id:target-5001"],
+    ))
+    .unwrap();
+    let ids: Vec<&str> = listed
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["target-5001"]);
+
+    // Normal ranked search with snippets still ranks the high-relevance session first.
+    let hits: Vec<Value> = serde_json::from_str(&ok(
+        home,
+        &["search", "commonneedle", "--json", "--limit", "1"],
+    ))
+    .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["session_id"], "high-rank");
+    assert!(
+        hits[0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("[commonneedle]")
+    );
+}

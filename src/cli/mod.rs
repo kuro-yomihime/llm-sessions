@@ -96,7 +96,9 @@ pub fn run() -> Result<()> {
                 hosts::refresh(&home, name.as_deref(), init)
             }
         },
-        Some(Command::Index(args)) if cli.read_only && !args.stats => {
+        Some(Command::Index(args))
+            if cli.read_only && (!args.stats || args.rebuild || args.vacuum) =>
+        {
             Err(Error::ReadOnly { what: "indexing" })
         }
         Some(Command::Index(args)) => index::build(&home, &args),
