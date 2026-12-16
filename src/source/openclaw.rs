@@ -108,6 +108,12 @@ WHERE a.session_id = ?1 ORDER BY a.active_position";
 const EVENTS_SQL: &str =
     "SELECT event_json FROM transcript_events WHERE session_id = ?1 ORDER BY seq";
 
+#[derive(Default)]
+struct IndexEntry {
+    metadata: Value,
+    subagent: bool,
+}
+
 #[derive(Debug)]
 pub struct OpenClaw {
     agents: PathBuf,
@@ -139,17 +145,21 @@ impl OpenClaw {
     /// One `sessions.json` index per directory, read at most once per
     /// `list()` and keyed by `sessionId`; entries without a transcript are
     /// ignored, so a stale entry costs nothing.
-    fn index(dir: &Path) -> HashMap<String, (String, Value)> {
+    fn index(dir: &Path) -> HashMap<String, IndexEntry> {
         let Ok(raw) = std::fs::read(dir.join(INDEX)) else {
             return HashMap::new();
         };
         let Ok(Value::Object(entries)) = serde_json::from_slice(&raw) else {
             return HashMap::new();
         };
-        let mut by_session_id = HashMap::new();
+        let mut by_session_id = HashMap::<_, IndexEntry>::new();
         for (key, entry) in entries {
             if let Some(id) = entry.get("sessionId").and_then(Value::as_str) {
-                by_session_id.insert(id.to_owned(), (key, entry));
+                // Keep the last alias's metadata, but any subagent key counts,
+                // just as it does in `subagent_ids` for SSH discovery.
+                let indexed = by_session_id.entry(id.to_owned()).or_default();
+                indexed.subagent |= is_subagent_key(&key);
+                indexed.metadata = entry;
             }
         }
         by_session_id
@@ -253,7 +263,7 @@ impl OpenClaw {
             }
             let (updated, size) = mtime(&path)?;
             let indexed = index.get(&id);
-            let entry = indexed.map(|(_, entry)| entry);
+            let entry = indexed.map(|indexed| &indexed.metadata);
             // Order by the transcript's own mtime; the index's `updatedAt` is
             // a cross-check only.
             out.push(SessionSummary {
@@ -279,7 +289,7 @@ impl OpenClaw {
                     .and_then(Value::as_str)
                     .filter(|dir| !dir.is_empty())
                     .map(PathBuf::from),
-                subagent: indexed.is_some_and(|(key, _)| is_subagent_key(key)),
+                subagent: indexed.is_some_and(|indexed| indexed.subagent),
                 size_bytes: Some(size),
                 ..SessionSummary::new(
                     id.clone(),
@@ -704,6 +714,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         let row = &listed[0];
         assert_eq!(row.id, "11111111-1111-4111-8111-111111111111");
+        assert!(!row.subagent);
         assert_eq!(row.title.as_deref(), Some("Fix the login flow"));
         assert_eq!(row.model.as_deref(), Some("glm-5"));
         assert_eq!(
@@ -715,6 +726,39 @@ mod tests {
             })
         );
         assert_eq!(row.recorded_cwd, None, "per-chat sessions claim no cwd");
+    }
+
+    #[test]
+    fn a_subagent_with_an_ordinary_alias_is_refused_in_either_key_order() {
+        use crate::runtime::insert::{Refusal, route};
+        use crate::runtime::live::Fleet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = transcript_dir(dir.path());
+        let source = store(dir.path());
+        write(
+            &sessions.join("child.jsonl"),
+            r#"{"type":"session","id":"child"}"#,
+        );
+
+        // Vary lexical order too: serde_json sorts object keys by default.
+        for index in [
+            r#"{"agent:main:main":{"sessionId":"child"},"agent:main:subagent:x":{"sessionId":"child"}}"#,
+            r#"{"agent:main:subagent:x":{"sessionId":"child"},"agent:main:telegram:1":{"sessionId":"child"}}"#,
+        ] {
+            write(&sessions.join(INDEX), index);
+            let listed = source.list().unwrap();
+            let [child] = listed.as_slice() else {
+                panic!("expected one transcript for {index}: {listed:?}");
+            };
+            assert!(subagent_ids(index.as_bytes()).unwrap().contains(&child.id));
+            assert!(child.subagent, "{index}");
+            assert_eq!(
+                route(child, Some(&source), &Fleet::default(), "hi"),
+                Err(Refusal::Subagent),
+                "{index}"
+            );
+        }
     }
 
     #[test]
