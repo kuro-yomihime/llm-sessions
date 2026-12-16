@@ -32,7 +32,7 @@ workflow:
     on_new_commit: interruptible
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"
       when: never
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH
@@ -72,6 +72,20 @@ stages:
     fi
     rustc --version && cargo --version
 
+# Cache archives, not executables. Verify the pinned digest on every restore.
+.install_tool: &install_tool
+  - |
+    mkdir -p "$CI_PROJECT_DIR/.ci-bin"
+    install_tool() {
+      local bin="$CI_PROJECT_DIR/.ci-bin/$1" archive="$CI_PROJECT_DIR/.ci-bin/$1.tar.gz"
+      if ! echo "$2  $archive" | sha256sum --check --status; then
+        curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "$3"
+        echo "$2  $archive" | sha256sum --check
+      fi
+      tar -xOzf "$archive" "$4" > "$bin"
+      chmod +x "$bin"
+    }
+
 # Shared setup for compiled Rust jobs:
 # - Cache compressed crate downloads (.crate tarballs + sparse index) rather
 #   than tens of thousands of unpacked source files in .cargo/registry/src.
@@ -86,10 +100,10 @@ stages:
   extends: .non_tag
   needs: []
   cache:
-    - key: "ci-tools-sccache-${SCCACHE_VERSION}-nextest-${NEXTEST_VERSION}"
+    - key: "archives-sccache-${SCCACHE_VERSION}-nextest-${NEXTEST_VERSION}"
       paths:
-        - .ci-bin/sccache
-        - .ci-bin/cargo-nextest
+        - .ci-bin/sccache.tar.gz
+        - .ci-bin/cargo-nextest.tar.gz
       policy: pull-push
       when: always
     - key: "cargo-cache-v1"
@@ -117,23 +131,14 @@ stages:
   before_script:
     - *ensure_toolchain
     - cargo clippy --version >/dev/null 2>&1 || rustup component add clippy
+    - *install_tool
     - |
-      mkdir -p "$CI_PROJECT_DIR/.ci-bin"
-      if [ ! -x "$CI_PROJECT_DIR/.ci-bin/sccache" ]; then
-        curl -fsSL --retry 3 --retry-delay 2 -o /tmp/sccache.tar.gz \
-          "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz"
-        echo "${SCCACHE_SHA256}  /tmp/sccache.tar.gz" | sha256sum -c -
-        tar -xzf /tmp/sccache.tar.gz --strip-components=1 -C "$CI_PROJECT_DIR/.ci-bin" \
-          "sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl/sccache"
-        rm -f /tmp/sccache.tar.gz
-      fi
-      if [ ! -x "$CI_PROJECT_DIR/.ci-bin/cargo-nextest" ]; then
-        curl -fsSL --retry 3 --retry-delay 2 -o /tmp/nextest.tar.gz \
-          "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-musl.tar.gz"
-        echo "${NEXTEST_SHA256}  /tmp/nextest.tar.gz" | sha256sum -c -
-        tar -xzf /tmp/nextest.tar.gz -C "$CI_PROJECT_DIR/.ci-bin" cargo-nextest
-        rm -f /tmp/nextest.tar.gz
-      fi
+      install_tool sccache "$SCCACHE_SHA256" \
+        "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+        "sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl/sccache"
+      install_tool cargo-nextest "$NEXTEST_SHA256" \
+        "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+        cargo-nextest
       export PATH="$CI_PROJECT_DIR/.ci-bin:$PATH"
       export RUSTC_WRAPPER="$CI_PROJECT_DIR/.ci-bin/sccache"
       trap 'rc=$?; sccache --stop-server || true; rm -rf target/debug/deps/llm_sessions-* target/debug/deps/libllm_sessions-* target/debug/deps/integration-* target/debug/.fingerprint/llm-sessions-*; exit "$rc"' EXIT
@@ -163,23 +168,18 @@ audit:
   variables:
     CARGO_HOME: $CI_PROJECT_DIR/.cargo-audit
   cache:
-    - key: "cargo-audit-${CARGO_AUDIT_VERSION}"
+    - key: "archive-cargo-audit-${CARGO_AUDIT_VERSION}"
       paths:
-        - .ci-bin/cargo-audit
+        - .ci-bin/cargo-audit.tar.gz
         - .cargo-audit/advisory-db
       policy: pull-push
       when: always
   script:
+    - *install_tool
     - |
-      mkdir -p "$CI_PROJECT_DIR/.ci-bin"
-      if [ ! -x "$CI_PROJECT_DIR/.ci-bin/cargo-audit" ]; then
-        curl -fsSL --retry 3 --retry-delay 2 -o /tmp/cargo-audit.tgz \
-          "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${CARGO_AUDIT_VERSION}/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}.tgz"
-        echo "${CARGO_AUDIT_SHA256}  /tmp/cargo-audit.tgz" | sha256sum -c -
-        tar -xzf /tmp/cargo-audit.tgz --strip-components=1 -C "$CI_PROJECT_DIR/.ci-bin" \
-          "cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}/cargo-audit"
-        rm -f /tmp/cargo-audit.tgz
-      fi
+      install_tool cargo-audit "$CARGO_AUDIT_SHA256" \
+        "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${CARGO_AUDIT_VERSION}/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}.tgz" \
+        "cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}/cargo-audit"
       "$CI_PROJECT_DIR/.ci-bin/cargo-audit" audit
 
 # Default-feature checks and full test suite in one target directory so clippy,
