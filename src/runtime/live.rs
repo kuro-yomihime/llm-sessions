@@ -72,9 +72,8 @@ pub struct Process {
     pub servers: Vec<u16>,
     /// Session transcripts this process currently holds open.
     pub open_sessions: Vec<PathBuf>,
-    /// Whether its descriptors could be read at all: `false` means
-    /// `open_sessions` is empty because nobody could look, not because it
-    /// holds nothing.
+    /// Whether every descriptor was inspected. Even a partial scan can
+    /// prove ownership, but it cannot rule out another open session.
     pub descriptors_known: bool,
     pub pane: Option<Pane>,
     pub activity: Activity,
@@ -146,11 +145,14 @@ impl Fleet {
                 Err(_) if proc.exists(pid) == Ok(false) => continue,
                 Err(_) => None,
             };
-            let descriptors_known = descriptors.is_some();
+            let mut descriptors_known = descriptors.is_some();
             let descriptors: Vec<PathBuf> = descriptors
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|(_, target)| target)
+                .filter_map(|(_, target)| {
+                    descriptors_known &= target.is_some();
+                    target
+                })
                 .collect();
             let ticks = proc.stat(pid).map_or(0, |stat| stat.ticks);
             let activity = match (elapsed, self.previous.get(&pid)) {

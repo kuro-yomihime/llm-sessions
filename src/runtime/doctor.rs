@@ -1066,6 +1066,29 @@ mod tests {
     }
 
     #[test]
+    fn partial_descriptors_cannot_rule_out_a_writer_or_hide_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("42");
+        fs::create_dir_all(pid.join("fd")).unwrap();
+        fs::create_dir(pid.join("fdinfo")).unwrap();
+        fs::write(pid.join("fd/3"), "").unwrap();
+        let database = dir.path().join("store.db");
+        std::os::unix::fs::symlink(&database, pid.join("fd/4")).unwrap();
+        let processes = [Process {
+            pid: 42,
+            comm: "agent".into(),
+            command: "agent".into(),
+            state: 'S',
+            parent: 1,
+        }];
+        let probe = || writer_holds_database(dir.path(), &processes, &database);
+        fs::write(pid.join("fdinfo/4"), "flags: 00\n").unwrap();
+        assert!(matches!(probe(), WriterProbe::Unreadable(_)));
+        fs::write(pid.join("fdinfo/4"), "flags: 02\n").unwrap();
+        assert!(matches!(probe(), WriterProbe::Present));
+    }
+
+    #[test]
     fn unreadable_cmdline_is_not_an_empty_cmdline() {
         let dir = tempfile::tempdir().unwrap();
         let proc_root = dir.path().join("proc");

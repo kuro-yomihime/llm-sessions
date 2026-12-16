@@ -894,6 +894,34 @@ mod tests {
     }
 
     #[test]
+    fn partial_descriptors_preserve_exact_owners_but_block_idle_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fleet = fleet_with_client(dir.path(), Some(&["/store/held.jsonl"]));
+        let bad = dir.path().join("70/fd/4");
+        std::fs::write(&bad, "").unwrap();
+        let proc = Proc::at(dir.path());
+        fleet.refresh_from(&proc);
+
+        let held = session("held");
+        let now = reattribute(&held, [&held], &fleet);
+        assert_eq!(now.liveness, Liveness::Live { pid: 70 });
+        assert!(matches!(
+            route(&now, Some(&Agent), &fleet, "hi"),
+            Err(Refusal::Unreachable { pid: 70, .. })
+        ));
+        let idle = session("idle");
+        assert_eq!(
+            route(&idle, Some(&Agent), &fleet, "hi"),
+            Err(Refusal::Unknown)
+        );
+        assert!(fleet.owners_known(SourceId::Omp));
+
+        std::fs::remove_file(bad).unwrap();
+        fleet.refresh_from(&proc);
+        assert!(route(&idle, Some(&Agent), &fleet, "hi").is_ok());
+    }
+
+    #[test]
     fn remote_rows_subagents_and_unsupported_agents_are_refused() {
         let fleet = Fleet::default();
         let mut remote = session("r1");

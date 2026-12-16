@@ -114,10 +114,9 @@ impl Proc {
         fs::read_link(self.dir(pid).join("cwd")).ok()
     }
 
-    /// Open descriptors with their symlink targets: `(name, target)`. A
-    /// `None` target is a dangling or unreadable link. An unreadable `fd`
-    /// directory is a whole-tree error, so a consumer can tell "no
-    /// descriptors" from "cannot look".
+    /// Open descriptors with their symlink targets. Closed descriptors are
+    /// skipped; `None` means inspection failed, not that the fd was closed.
+    /// An unreadable `fd` directory is a whole-tree error.
     pub fn descriptors(
         &self,
         pid: u32,
@@ -125,8 +124,9 @@ impl Proc {
         let fd_dir = self.dir(pid).join("fd");
         let mut out = Vec::new();
         for entry in fs::read_dir(&fd_dir)? {
-            let entry = entry?;
-            out.push((entry.file_name(), fs::read_link(entry.path()).ok()));
+            if let Some(descriptor) = read_descriptor(entry?) {
+                out.push(descriptor);
+            }
         }
         Ok(out)
     }
@@ -164,6 +164,16 @@ impl Proc {
         }
         Ok(sockets)
     }
+}
+
+fn read_descriptor(entry: fs::DirEntry) -> Option<(OsString, Option<PathBuf>)> {
+    let target = match fs::read_link(entry.path()) {
+        Ok(target) => Some(target),
+        // The fd closed between readdir and readlink.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => None,
+    };
+    Some((entry.file_name(), target))
 }
 
 /// One `net/tcp` row, reduced to what joining clients to servers needs.
@@ -224,6 +234,16 @@ pub fn socket_inode(target: &std::path::Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_descriptor_closed_after_listing_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let fd = dir.path().join("3");
+        std::os::unix::fs::symlink("socket:[12]", &fd).unwrap();
+        let entry = fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap();
+        fs::remove_file(fd).unwrap();
+        assert_eq!(read_descriptor(entry), None);
+    }
 
     #[test]
     fn process_inventory_distinguishes_missing_and_unreadable_roots_from_empty() {
