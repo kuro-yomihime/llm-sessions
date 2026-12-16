@@ -100,6 +100,12 @@ pub fn route(
         return Err(Refusal::Subagent);
     }
     let Some(pid) = session.liveness.pid() else {
+        // agy can retain a conversation in memory without an open descriptor.
+        if session.source == SourceId::Agy
+            && fleet.processes().iter().any(|p| p.agent == SourceId::Agy)
+        {
+            return Err(Refusal::Unknown);
+        }
         let command = source
             .and_then(|source| source.insert_command(&session.id, message))
             .ok_or(Refusal::Unsupported(session.source))?;
@@ -891,6 +897,34 @@ mod tests {
         let mut other = session("s1");
         other.source = SourceId::Omp;
         assert!(route(&other, Some(&Agent), &unreadable, "hi").is_ok());
+    }
+
+    #[test]
+    fn partial_descriptors_preserve_exact_owners_but_block_idle_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fleet = fleet_with_client(dir.path(), Some(&["/store/held.jsonl"]));
+        let bad = dir.path().join("70/fd/4");
+        std::fs::write(&bad, "").unwrap();
+        let proc = Proc::at(dir.path());
+        fleet.refresh_from(&proc);
+
+        let held = session("held");
+        let now = reattribute(&held, [&held], &fleet);
+        assert_eq!(now.liveness, Liveness::Live { pid: 70 });
+        assert!(matches!(
+            route(&now, Some(&Agent), &fleet, "hi"),
+            Err(Refusal::Unreachable { pid: 70, .. })
+        ));
+        let idle = session("idle");
+        assert_eq!(
+            route(&idle, Some(&Agent), &fleet, "hi"),
+            Err(Refusal::Unknown)
+        );
+        assert!(fleet.owners_known(SourceId::Omp));
+
+        std::fs::remove_file(bad).unwrap();
+        fleet.refresh_from(&proc);
+        assert!(route(&idle, Some(&Agent), &fleet, "hi").is_ok());
     }
 
     #[test]

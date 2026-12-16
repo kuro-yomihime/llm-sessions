@@ -159,7 +159,11 @@ pub fn local_scan(home: &Path, sources: &[Box<dyn Source>]) -> Scan {
 /// price them. `llm-sessions index` already parsed those bodies; borrow its answer
 /// rather than reparsing 280 MB to fill a column.
 fn borrow_cached_usage(home: &Path, scan: &mut Scan) {
-    let Ok(index) = Index::open(&Index::default_path(home)) else {
+    borrow_cached_usage_at(&Index::default_path(home), scan);
+}
+
+fn borrow_cached_usage_at(path: &Path, scan: &mut Scan) {
+    let Ok(index) = Index::open_read_only(path) else {
         return;
     };
     let Ok(cached) = index.usage() else { return };
@@ -250,24 +254,17 @@ pub fn resolve<'a>(
 /// The parser is shared by every frontend, so `body:` has to mean the same
 /// thing everywhere; it is answered by the index and fails without one.
 pub fn body_hits(home: &Path, query: &Query) -> Option<Result<HashSet<(SourceId, String)>>> {
+    body_hits_at(&Index::default_path(home), query)
+}
+
+fn body_hits_at(path: &Path, query: &Query) -> Option<Result<HashSet<(SourceId, String)>>> {
     if !query.needs_index() {
         return None;
     }
-    let path = Index::default_path(home);
-    // A read must not build the index: `Index::open` would happily create an
-    // empty one and the caller could not tell "no matches" from "no index".
-    if !path.is_file() {
-        return Some(Err(Error::Io {
-            path,
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "no index"),
-        }));
-    }
     let expression = query.body_query()?;
-    Some(
-        Index::open(&path)
-            .and_then(|index| index.search(&expression, 5000))
-            .map(|hits| hits.into_iter().map(|h| (h.source, h.session_id)).collect()),
-    )
+    // A read must not build or migrate the index: `Index::open` would create an
+    // empty one and the caller could not tell "no matches" from "no index".
+    Some(Index::open_read_only(path).and_then(|index| index.search_keys(&expression)))
 }
 
 fn query_hosts<T: Send>(
@@ -397,5 +394,164 @@ mod tests {
     fn an_id_two_agents_share_is_ambiguous() {
         let rows = [row(SourceId::Omp, "same"), row(SourceId::Codex, "same")];
         assert!(matches!(resolve(&rows, "same"), Resolved::Ambiguous(c) if c.len() == 2));
+    }
+
+    struct RestorePermissions(Vec<(PathBuf, std::fs::Permissions)>);
+
+    impl RestorePermissions {
+        fn lock(&mut self, path: &Path, mode: u32) {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let original = std::fs::metadata(path).unwrap().permissions();
+            self.0.push((path.to_path_buf(), original));
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            for (path, permissions) in self.0.drain(..).rev() {
+                let _ = std::fs::set_permissions(path, permissions);
+            }
+        }
+    }
+
+    #[test]
+    fn cached_usage_and_body_hits_never_create_a_missing_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache/llm-sessions");
+        let path = cache_dir.join("index.db");
+
+        let mut scan = Scan {
+            sessions: vec![row(SourceId::Omp, "one")],
+            ..Scan::default()
+        };
+        borrow_cached_usage_at(&path, &mut scan);
+        assert_eq!(scan.sessions[0].usage, None);
+        assert!(!cache_dir.exists());
+        assert!(!path.exists());
+
+        assert!(body_hits_at(&path, &Query::parse("source:omp")).is_none());
+        assert!(!cache_dir.exists());
+
+        let result = body_hits_at(&path, &Query::parse("body:needle")).unwrap();
+        assert!(matches!(
+            result,
+            Err(Error::Io { path: err_path, source })
+                if err_path == path && source.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(!cache_dir.exists());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn read_only_legacy_index_serves_body_hits_and_cached_usage_without_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let path = cache_dir.join("index.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE docs (
+                source TEXT NOT NULL, session_id TEXT NOT NULL, locator_kind TEXT NOT NULL,
+                locator_path TEXT NOT NULL, locator_id TEXT, freshness TEXT NOT NULL,
+                title TEXT, workspace TEXT, updated INTEGER NOT NULL,
+                UNIQUE (source, session_id)
+             );
+             CREATE VIRTUAL TABLE body USING fts5(text);
+             INSERT INTO docs VALUES ('omp', 'legacy-1', 'row', 'fixture.db', 'legacy-1',
+                 'row:0', 'legacy', '/workspace', 0);
+             INSERT INTO body(rowid, text) VALUES (1, 'preserved needle');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut guard = RestorePermissions(Vec::new());
+        guard.lock(&path, 0o444);
+        guard.lock(&cache_dir, 0o555);
+
+        let mut scan = Scan {
+            sessions: vec![row(SourceId::Omp, "legacy-1")],
+            ..Scan::default()
+        };
+        borrow_cached_usage_at(&path, &mut scan);
+        assert_eq!(scan.sessions[0].usage, None);
+
+        let hits = body_hits_at(&path, &Query::parse("body:preserved"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hits,
+            HashSet::from([(SourceId::Omp, "legacy-1".to_owned())])
+        );
+    }
+
+    #[test]
+    fn body_hits_keeps_the_5001st_hit_for_metadata_filtering() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        drop(Index::open(&path).unwrap());
+        let mut conn = rusqlite::Connection::open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        {
+            let mut insert_doc = tx
+                .prepare(
+                    "INSERT INTO docs (
+                        source, session_id, locator_kind, locator_path, locator_id,
+                        freshness, title, workspace, updated, turns, model_usage,
+                        body_truncated, reader_version
+                     ) VALUES (
+                        ?1, ?2, 'row', 'fixture.db', ?2, 'row:0', ?2, '/workspace', 0, 1,
+                        '{}', 0, 2
+                     )",
+                )
+                .unwrap();
+            let mut insert_body = tx
+                .prepare("INSERT INTO body (rowid, text) VALUES (?1, ?2)")
+                .unwrap();
+            for i in 0..5000 {
+                let id = format!("omp-{i:04}");
+                insert_doc.execute(rusqlite::params!["omp", id]).unwrap();
+                let rowid = tx.last_insert_rowid();
+                insert_body
+                    .execute(rusqlite::params![
+                        rowid,
+                        "commonneedle commonneedle commonneedle"
+                    ])
+                    .unwrap();
+            }
+            insert_doc
+                .execute(rusqlite::params!["codex", "codex-5001"])
+                .unwrap();
+            let rowid = tx.last_insert_rowid();
+            let diluted = format!("commonneedle {}", "filler ".repeat(120));
+            insert_body
+                .execute(rusqlite::params![rowid, diluted])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(conn);
+
+        let query = Query::parse("body:commonneedle source:codex");
+        let hits = body_hits_at(&path, &query).unwrap().unwrap();
+        assert_eq!(hits.len(), 5001);
+        assert!(hits.contains(&(SourceId::Codex, "codex-5001".to_owned())));
+
+        let sessions = [
+            row(SourceId::Omp, "omp-0000"),
+            row(SourceId::Codex, "codex-5001"),
+        ];
+        let filters = crate::catalog::query::Filters {
+            query: &query,
+            hits: Some(&hits),
+            show_archived: false,
+            live_only: false,
+        };
+        let matched: Vec<&str> = sessions
+            .iter()
+            .filter(|session| crate::catalog::query::eligible(session, &filters))
+            .map(|session| session.id.as_str())
+            .collect();
+        assert_eq!(matched, ["codex-5001"]);
     }
 }

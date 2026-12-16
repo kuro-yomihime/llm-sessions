@@ -305,7 +305,15 @@ fn summary_from_sql(
         origin_id: None,
         routes: Vec::new(),
         workspace: None,
-        recorded_cwd: text(row.get("cwd")).map(PathBuf::from),
+        recorded_cwd: if source == SourceId::Agy {
+            source::cursor::file_uri_path(
+                row.get("workspace_uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
+        } else {
+            text(row.get("cwd")).map(PathBuf::from)
+        },
         trust: PathTrust::Recorded,
         title: text(row.get("title"))
             .or_else(|| text(row.get("summary")))
@@ -316,7 +324,12 @@ fn summary_from_sql(
         model: text(row.get("model")),
         branch: text(row.get("branch")),
         parent: text(row.get("parent")),
-        subagent: false,
+        subagent: source == SourceId::Agy
+            && (row
+                .get("parent")
+                .and_then(Value::as_str)
+                .is_some_and(|p| !p.is_empty())
+                || number(row.get("nesting_depth")).unwrap_or_default() != 0.0),
         archived: number(row.get("archived")).is_some_and(|flag| flag != 0.0),
         usage: priced.then_some(Usage {
             input,
@@ -617,6 +630,14 @@ mod tests {
         );
         assert_eq!(row.usage, None, "no counted tokens is not zero tokens");
         assert_eq!(row.updated.unix_timestamp(), EPOCH);
+    }
+
+    #[test]
+    fn agy_shell_listing_preserves_child_and_workspace() {
+        let json = r#"[{"id":"child","workspace_uri":"file:///a%20b","parent":"main","updated_at":"2026-01-02T03:04:05+00:00"}]"#;
+        let rows = listing(&[format!("S\tagy\t{}", encode_base64(json.as_bytes()))]);
+        assert!(rows[0].subagent);
+        assert_eq!(rows[0].recorded_cwd, Some(PathBuf::from("/a b")));
     }
 
     #[test]

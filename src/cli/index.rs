@@ -14,12 +14,8 @@ use super::{
 
 pub(super) fn build(home: &Path, args: &IndexArgs) -> Result<()> {
     let path = Index::default_path(home);
-    if args.rebuild && path.exists() {
-        std::fs::remove_file(&path).map_err(llm_sessions::error::io(&path))?;
-    }
-
     if args.stats {
-        let index = Index::open(&path)?;
+        let index = Index::open_read_only(&path)?;
         let stats = index.stats()?;
         emit(&format!(
             "{} document(s), {:.1} MiB at {}",
@@ -31,6 +27,10 @@ pub(super) fn build(home: &Path, args: &IndexArgs) -> Result<()> {
             emit(&format!("covering {} to {}", oldest.date(), newest.date()));
         }
         return Ok(());
+    }
+
+    if args.rebuild && path.exists() {
+        std::fs::remove_file(&path).map_err(llm_sessions::error::io(&path))?;
     }
 
     if args.vacuum {
@@ -74,7 +74,7 @@ pub(super) fn build(home: &Path, args: &IndexArgs) -> Result<()> {
 }
 
 pub(super) fn search(home: &Path, args: &SearchArgs) -> Result<()> {
-    let index = Index::open(&Index::default_path(home))?;
+    let index = Index::open_read_only(&Index::default_path(home))?;
     // The index is this machine's, so peers are never contacted; process
     // state costs a probe, paid only when a filter can read it.
     let liveliness = if args.filters.live || args.filters.query.is_some() {
