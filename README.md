@@ -72,9 +72,11 @@ identifies the project. Text, tool calls and generic text results are supported;
 other step types show metadata only. Missing bodies and legacy `.pb` files
 cannot be opened. Gemini CLI history is separate.
 
-T3 profiles under `~/.t3/userdata/providers/antigravity/<sha256>/antigravity-acp`
-use `uuid@sha256` IDs, including parent links. A matching provider instance ID
-in T3 settings labels the row; otherwise the digest prefix is shown. ACP sessions
+Set `LLMS_T3=1` to include configured Antigravity profiles in scans, for example
+`LLMS_T3=1 llm-sessions list -q source:agy`. Disabled instances are skipped.
+This also includes those profiles in `serve` and `index` when set for those commands.
+Profiles use `uuid@sha256` IDs, including parent links, and the T3 instance
+ID labels each row. ACP sessions
 are browse-only: `agy --conversation` cannot select ACP's application directory.
 Shell-only SSH peers can list the native index; install `llm-sessions` on the
 peer to read transcripts or discover T3 profiles. Remote agy writes are refused.

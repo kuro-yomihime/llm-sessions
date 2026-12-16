@@ -13,6 +13,7 @@ pub mod opencode;
 pub(crate) mod opencode_schema;
 pub(crate) mod opencode_v2;
 pub mod remote;
+pub mod t3;
 
 use std::fs::File;
 use std::io::Read;

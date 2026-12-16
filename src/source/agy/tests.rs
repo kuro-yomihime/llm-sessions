@@ -21,14 +21,24 @@ fn profiles_scope_children_and_only_native_idle_roots_are_writable() {
     let home = tmp.path();
     let root = home.join(".gemini/antigravity-cli");
     let summaries = fixture(&root);
-    let digest = format!("{:x}", Sha256::digest(b"example"));
-    fixture(&home.join(PROVIDERS).join(&digest).join("antigravity-acp"));
+    let digest = "50d858e0985ecc7f60418aaf0cc5ab587f42c2570a884095a9e8ccacd0f6545c";
+    let data = home.join(".t3/userdata");
+    fixture(
+        &data
+            .join("providers/antigravity")
+            .join(digest)
+            .join("antigravity-acp"),
+    );
     std::fs::write(
         home.join(".t3/userdata/settings.json"),
         r#"{"providerInstances":{"example":{"driver":"antigravity"}}}"#,
     )
     .unwrap();
-    let source = Agy::new(home);
+    assert_eq!(
+        Agy::with_profiles(home, Ok(vec![])).list().unwrap().len(),
+        2
+    );
+    let source = Agy::with_profiles(home, t3::read(&data));
     let rows = source.list().unwrap();
     assert_eq!(rows.len(), 4);
     let child = rows

@@ -5,11 +5,9 @@ mod steps;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use crate::source::t3;
 
 use crate::error::{Error, Result, sql};
 use crate::model::{Locator, SessionSummary, SourceId, Transcript};
@@ -17,28 +15,20 @@ use crate::source::{Source, clean_title, cursor::file_uri_path, file_locator, pa
 use crate::storage::sqlite;
 
 const SUMMARIES: &str = "conversation_summaries.db";
-const PROVIDERS: &str = ".t3/userdata/providers/antigravity";
 const NATIVE: &str = ".gemini/antigravity-cli";
-
-#[derive(Deserialize)]
-struct Settings {
-    #[serde(rename = "providerInstances")]
-    instances: HashMap<String, Provider>,
-}
-
-#[derive(Deserialize)]
-struct Provider {
-    driver: Option<String>,
-}
 
 #[derive(Debug)]
 pub struct Agy {
     home: PathBuf,
+    stores: Vec<Store>,
+    discovery_error: Option<String>,
 }
 
+#[derive(Debug)]
 struct Store {
     root: PathBuf,
     profile: Option<String>,
+    label: Option<String>,
 }
 
 fn uuid(id: &str) -> bool {
@@ -60,7 +50,7 @@ impl Store {
         self.root.join("conversations").join(format!("{id}.db"))
     }
 
-    fn list(&self, label: Option<&str>, out: &mut Vec<SessionSummary>) -> Result<()> {
+    fn list(&self, out: &mut Vec<SessionSummary>) -> Result<()> {
         let db = self.root.join(SUMMARIES);
         if !db.is_file() {
             return Ok(());
@@ -86,7 +76,7 @@ impl Store {
                     .and_then(|uris| file_uri_path(uris.first()?));
                 let parent: String = row.get(4)?;
                 let title = clean_title(&row.get::<_, String>(1)?);
-                let title = match label {
+                let title = match &self.label {
                     Some(name) => Some(format!("[{name}] {}", title.as_deref().unwrap_or(&id))),
                     None => title,
                 };
@@ -115,35 +105,43 @@ impl Store {
 
 impl Agy {
     pub fn new(home: &Path) -> Self {
-        Self {
-            home: home.to_owned(),
-        }
+        let profiles = if std::env::var_os("LLMS_T3").is_some_and(|v| v == "1") {
+            t3::discover(home)
+        } else {
+            Ok(Vec::new())
+        };
+        Self::with_profiles(home, profiles)
     }
 
-    fn stores(&self) -> Vec<Store> {
+    fn with_profiles(home: &Path, profiles: Result<Vec<t3::Instance>>) -> Self {
         let mut stores = vec![Store {
-            root: self.home.join(NATIVE),
+            root: home.join(NATIVE),
             profile: None,
+            label: None,
         }];
-        if let Ok(entries) = std::fs::read_dir(self.home.join(PROVIDERS)) {
-            for entry in entries.flatten() {
-                let Ok(name) = entry.file_name().into_string() else {
-                    continue;
-                };
-                if name.len() == 64
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                    && entry.file_type().is_ok_and(|t| t.is_dir())
-                {
-                    stores.push(Store {
-                        root: entry.path().join("antigravity-acp"),
-                        profile: Some(name),
-                    });
+        let discovery_error = match profiles {
+            Ok(instances) => {
+                for instance in instances {
+                    if instance.enabled == Some(false) {
+                        continue;
+                    }
+                    if let Some(profile) = instance.profile {
+                        stores.push(Store {
+                            profile: Some(profile.digest),
+                            root: profile.root,
+                            label: Some(instance.id),
+                        });
+                    }
                 }
+                None
             }
+            Err(error) => Some(error.to_string()),
+        };
+        Self {
+            home: home.to_owned(),
+            stores,
+            discovery_error,
         }
-        stores
     }
 
     // Only the native CLI can use --conversation. ACP's --app-data-dir
@@ -210,32 +208,16 @@ impl Source for Agy {
         SourceId::Agy
     }
     fn roots(&self) -> Vec<PathBuf> {
-        self.stores()
-            .into_iter()
-            .map(|s| s.root.join(SUMMARIES))
-            .collect()
+        self.stores.iter().map(|s| s.root.join(SUMMARIES)).collect()
     }
 
     fn list(&self) -> Result<Vec<SessionSummary>> {
-        let stores = self.stores();
-        let mut labels = HashMap::new();
-        if stores.len() > 1
-            && let Ok(file) = std::fs::File::open(self.home.join(".t3/userdata/settings.json"))
-            && let Ok(settings) = serde_json::from_reader::<_, Settings>(file)
-        {
-            for (name, provider) in settings.instances {
-                if provider.driver.as_deref() == Some("antigravity") {
-                    labels.insert(format!("{:x}", Sha256::digest(name.as_bytes())), name);
-                }
-            }
+        if let Some(error) = &self.discovery_error {
+            return Err(Error::UnreadableConfig(error.clone()));
         }
         let mut rows = Vec::new();
-        for store in stores {
-            let label = store
-                .profile
-                .as_ref()
-                .map(|digest| labels.get(digest).map_or(&digest[..12], String::as_str));
-            store.list(label, &mut rows)?;
+        for store in &self.stores {
+            store.list(&mut rows)?;
         }
         Ok(rows)
     }
@@ -244,8 +226,8 @@ impl Source for Agy {
         let db = file_locator(self.id(), locator)?;
         let id = db.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         let Some(store) = self
-            .stores()
-            .into_iter()
+            .stores
+            .iter()
             .find(|store| uuid(id) && store.body(id) == db)
         else {
             return Err(Error::MissingRow {

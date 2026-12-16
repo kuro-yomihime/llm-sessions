@@ -12,6 +12,7 @@ fn run(home: &Path, arguments: &[&str]) -> Output {
         .args(arguments)
         .env("HOME", home)
         .env_remove("T3CODE_HOME")
+        .env_remove("LLMS_T3")
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_STATE_HOME", home.join(".local/state"))
         .env("XDG_CACHE_HOME", home.join(".cache"))
@@ -58,7 +59,24 @@ fn t3_discovery_keeps_instances_separate_and_settings_private() {
     assert_eq!(rows[1]["root"], json!(root));
     assert_eq!(rows[2]["driver"], "acpRegistry");
     assert!(!rows.to_string().contains("private"));
-    assert!(!ok(home, &["sources", "--json"]).contains("agy_work"));
+    assert!(!ok(home, &["sources", "--json"]).contains("antigravity-acp"));
+    let scan = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_llm-sessions"))
+            .args(["--read-only", "sources", "--json"])
+            .env_clear()
+            .env("HOME", home.join("isolated"))
+            .env("T3CODE_HOME", home.join(".t3"))
+            .env("LLMS_T3", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(scan().contains("antigravity-acp"));
+    let mut disabled = config;
+    disabled["providerInstances"]["agy_work"]["enabled"] = json!(false);
+    fs::write(&settings, disabled.to_string()).unwrap();
+    assert!(!scan().contains("antigravity-acp"));
     fs::write(settings, r#"{"providerInstances":"private"}"#).unwrap();
     let output = run(home, &args);
     assert!(!output.status.success());
