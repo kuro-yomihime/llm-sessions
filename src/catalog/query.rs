@@ -25,6 +25,15 @@ pub struct Filters<'a> {
 }
 
 pub fn eligible(session: &SessionSummary, filters: &Filters<'_>) -> bool {
+    eligible_with_title(session, filters, session.title.as_deref())
+}
+
+/// Callers that cannot disclose titles must exclude them from free text too.
+pub(crate) fn eligible_with_title(
+    session: &SessionSummary,
+    filters: &Filters<'_>,
+    title: Option<&str>,
+) -> bool {
     if !filters.query.has_archived_filter() && !filters.show_archived && session.archived {
         return false;
     }
@@ -36,7 +45,7 @@ pub fn eligible(session: &SessionSummary, filters: &Filters<'_>) -> bool {
     {
         return false;
     }
-    filters.query.matches(session)
+    filters.query.matches_with_title(session, title)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,9 +198,13 @@ impl Query {
 
     /// Metadata predicate. `body:` terms are ignored here.
     pub fn matches(&self, session: &SessionSummary) -> bool {
+        self.matches_with_title(session, session.title.as_deref())
+    }
+
+    fn matches_with_title(&self, session: &SessionSummary, title: Option<&str>) -> bool {
         if !self.free_terms.is_empty() {
             let mut searchable = String::new();
-            if let Some(title) = &session.title {
+            if let Some(title) = title {
                 searchable.push_str(title);
                 searchable.push('\n');
             }

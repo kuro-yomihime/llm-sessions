@@ -37,9 +37,22 @@ CREATE TABLE IF NOT EXISTS docs (
     model_usage  TEXT NOT NULL DEFAULT '{}',
     body_truncated INTEGER NOT NULL DEFAULT 0,
     body_limit INTEGER,
+    reader_version INTEGER NOT NULL DEFAULT 0,
+    body_bytes INTEGER,
     UNIQUE (source, session_id)
 );
-CREATE VIRTUAL TABLE IF NOT EXISTS body USING fts5(text);";
+CREATE VIRTUAL TABLE IF NOT EXISTS body USING fts5(text);
+CREATE INDEX IF NOT EXISTS docs_updated ON docs (updated);";
+
+/// Maximum queued writes per transaction during a refresh.
+/// Keeps write transactions short so concurrent readers/writers are not held off
+/// while amortizing `SQLite` commit overhead.
+const WRITE_BATCH_MAX_OPS: usize = 128;
+
+/// Maximum buffered body bytes per transaction during a refresh.
+/// Bounds peak memory on large cold builds without holding writer locks across
+/// slow transcript I/O.
+const WRITE_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// A cached body index kept outside every agent's store.
 ///
@@ -148,12 +161,146 @@ pub struct IndexStats {
 
 #[derive(Clone, Debug)]
 struct DocumentState {
+    locator_kind: String,
+    locator_path: String,
+    locator_id: Option<String>,
     freshness: String,
+    title: Option<String>,
+    workspace: Option<String>,
+    updated: i64,
+    tokens_input: Option<i64>,
+    tokens_output: Option<i64>,
+    cost: Option<f64>,
     derived: bool,
     body_truncated: bool,
     body_limit: Option<usize>,
     /// Which reader wrote the row; see [`READER_VERSION`].
     reader_version: i64,
+}
+
+impl DocumentState {
+    fn apply_metadata(&mut self, update: &MetadataUpdate) {
+        update.locator_kind.clone_into(&mut self.locator_kind);
+        self.locator_path.clone_from(&update.locator_path);
+        self.locator_id.clone_from(&update.locator_id);
+        self.title.clone_from(&update.title);
+        self.workspace.clone_from(&update.workspace);
+        self.updated = update.updated;
+        if let Some(input) = update.tokens_input {
+            self.tokens_input = Some(input);
+        }
+        if let Some(output) = update.tokens_output {
+            self.tokens_output = Some(output);
+        }
+        if let Some(cost) = update.cost {
+            self.cost = Some(cost);
+        }
+    }
+}
+
+struct MetadataUpdate {
+    source: &'static str,
+    session_id: String,
+    locator_kind: &'static str,
+    locator_path: String,
+    locator_id: Option<String>,
+    title: Option<String>,
+    workspace: Option<String>,
+    updated: i64,
+    tokens_input: Option<i64>,
+    tokens_output: Option<i64>,
+    cost: Option<f64>,
+}
+
+struct PreparedDocument {
+    source: &'static str,
+    session_id: String,
+    locator_kind: &'static str,
+    locator_path: String,
+    locator_id: Option<String>,
+    freshness: String,
+    title: Option<String>,
+    workspace: Option<String>,
+    updated: i64,
+    tokens_input: Option<i64>,
+    tokens_output: Option<i64>,
+    cost: Option<f64>,
+    turns: i64,
+    first_prompt: Option<String>,
+    model_usage: String,
+    body: String,
+    body_truncated: bool,
+    body_limit: Option<i64>,
+    body_bytes: i64,
+}
+
+impl PreparedDocument {
+    fn build(
+        session: &SessionSummary,
+        freshness: String,
+        transcript: &Transcript,
+        max_body: Option<usize>,
+    ) -> Result<Self> {
+        let (locator_kind, path, locator_id) = locator_parts(&session.locator);
+        let workspace = session
+            .workspace
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        let usage = session.usage.or_else(|| transcript.usage());
+        let turns = i64::try_from(transcript.turns.len()).unwrap_or(i64::MAX);
+        let first_prompt = transcript.first_user_prompt().map(str::to_owned);
+        let (body, body_truncated) = truncate_body_in_place(transcript.searchable_text(), max_body);
+        let body_limit = max_body.map(|limit| i64::try_from(limit).unwrap_or(i64::MAX));
+        let body_bytes = i64::try_from(body.len()).unwrap_or(i64::MAX);
+        let model_usage = serde_json::to_string(&transcript.usage_by_model())?;
+        Ok(Self {
+            source: session.source.name(),
+            session_id: session.id.clone(),
+            locator_kind,
+            locator_path: path.to_string_lossy().into_owned(),
+            locator_id: locator_id.map(str::to_owned),
+            freshness,
+            title: session.title.clone(),
+            workspace,
+            updated: session.updated.unix_timestamp(),
+            tokens_input: usage.map(|usage| i64::try_from(usage.input).unwrap_or(i64::MAX)),
+            tokens_output: usage.map(|usage| i64::try_from(usage.output).unwrap_or(i64::MAX)),
+            cost: stored_cost(session.source, usage).filter(|cost| !cost.is_nan()),
+            turns,
+            first_prompt,
+            model_usage,
+            body,
+            body_truncated,
+            body_limit,
+            body_bytes,
+        })
+    }
+
+    fn document_state(&self) -> DocumentState {
+        DocumentState {
+            locator_kind: self.locator_kind.to_owned(),
+            locator_path: self.locator_path.clone(),
+            locator_id: self.locator_id.clone(),
+            freshness: self.freshness.clone(),
+            title: self.title.clone(),
+            workspace: self.workspace.clone(),
+            updated: self.updated,
+            tokens_input: self.tokens_input,
+            tokens_output: self.tokens_output,
+            cost: self.cost,
+            derived: true,
+            body_truncated: self.body_truncated,
+            body_limit: self
+                .body_limit
+                .and_then(|limit| usize::try_from(limit).ok()),
+            reader_version: READER_VERSION,
+        }
+    }
+}
+
+enum PendingWrite {
+    UpdateMetadata(MetadataUpdate),
+    ReplaceDocument(PreparedDocument),
 }
 
 impl Index {
@@ -257,10 +404,17 @@ impl Index {
             .iter()
             .map(|source| (source.id(), source.as_ref()))
             .collect();
-        let present: HashSet<(String, String)> = retained
-            .iter()
-            .map(|session| (session.source.name().to_owned(), session.id.clone()))
-            .collect();
+        let mut present: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for session in &retained {
+            present
+                .entry(session.source.name())
+                .or_default()
+                .insert(session.id.as_str());
+        }
+
+        let mut existing = self.existing_docs()?;
+        let mut pending = Vec::new();
+        let mut pending_bytes = 0usize;
 
         for session in retained {
             let Some(source) = source_by_id.get(&session.source) else {
@@ -272,16 +426,26 @@ impl Index {
                 continue;
             };
 
-            let state = self.doc_state(session)?;
-            if state.as_ref().is_some_and(|state| {
+            let state = existing
+                .get_mut(session.source.name())
+                .and_then(|by_id| by_id.get_mut(&session.id));
+            if let Some(state) = state.filter(|state| {
                 state.derived
                     && state.reader_version == READER_VERSION
                     && state.freshness == freshness
                     && !needs_reindex_for_body_limit(state, options.max_body)
             }) {
                 // Metadata can change independently of the body. Keeping it current
-                // does not violate the no-reparse guarantee for an unchanged key.
-                self.update_metadata(session)?;
+                // does not violate the no-reparse guarantee for an unchanged key,
+                // while skipping writes when nothing actually changed.
+                if let Some(update) = metadata_update(state, session) {
+                    state.apply_metadata(&update);
+                    pending.push(PendingWrite::UpdateMetadata(update));
+                    if pending.len() >= WRITE_BATCH_MAX_OPS {
+                        self.flush_writes(&mut pending, &[])?;
+                        pending_bytes = 0;
+                    }
+                }
                 continue;
             }
 
@@ -289,16 +453,32 @@ impl Index {
                 stats.failed += 1;
                 continue;
             };
-            self.replace_document(session, &freshness, &transcript, options.max_body)?;
+            let doc = PreparedDocument::build(session, freshness, &transcript, options.max_body)?;
+            pending_bytes = pending_bytes.saturating_add(doc.body.len());
+            existing
+                .entry(session.source.name().to_owned())
+                .or_default()
+                .insert(session.id.clone(), doc.document_state());
+            pending.push(PendingWrite::ReplaceDocument(doc));
             stats.reindexed += 1;
+
+            if pending.len() >= WRITE_BATCH_MAX_OPS || pending_bytes >= WRITE_BATCH_MAX_BYTES {
+                self.flush_writes(&mut pending, &[])?;
+                pending_bytes = 0;
+            }
         }
 
-        let indexed = self.indexed_keys()?;
-        for (source, session_id) in indexed {
-            if !present.contains(&(source.clone(), session_id.clone())) {
-                self.remove_document(&source, &session_id)?;
-                stats.removed += 1;
+        let mut vanished = Vec::new();
+        for (source, by_id) in &existing {
+            let present_ids = present.get(source.as_str());
+            for session_id in by_id.keys() {
+                if present_ids.is_none_or(|ids| !ids.contains(session_id.as_str())) {
+                    vanished.push((source.as_str(), session_id.as_str()));
+                }
             }
+        }
+        if !pending.is_empty() || !vanished.is_empty() {
+            stats.removed += self.flush_writes(&mut pending, &vanished)?;
         }
         if let Some(max_bytes) = options.max_bytes {
             stats.removed += self.prune_to(max_bytes)?;
@@ -732,168 +912,296 @@ impl Index {
         Ok(present)
     }
 
-    /// Freshness key of an existing row, plus whether its body-derived
-    /// columns were ever filled.
+    /// Load every indexed row's freshness, metadata, and derived-column markers
+    /// in one query so refreshes never issue per-session `SELECT`s or no-op
+    /// `UPDATE`s.
     ///
     /// A database migrated from the pre-usage schema has a valid freshness
     /// key and empty derived columns. Treating that as up to date would leave
     /// `turns` and `first_prompt` `NULL` forever, so such a row is reparsed
     /// once — after which the freshness key alone governs again.
-    fn doc_state(&self, session: &SessionSummary) -> Result<Option<DocumentState>> {
-        self.conn
-            .query_row(
-                "SELECT freshness, turns IS NOT NULL, model_usage, body_truncated, body_limit,
+    fn existing_docs(&self) -> Result<HashMap<String, HashMap<String, DocumentState>>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT source, session_id, locator_kind, locator_path, locator_id,
+                        freshness, title, workspace, updated, tokens_input, tokens_output,
+                        cost, turns IS NOT NULL, model_usage, body_truncated, body_limit,
                         reader_version
-                 FROM docs WHERE source = ?1 AND session_id = ?2",
-                params![session.source.name(), session.id],
-                |row| {
-                    let body_limit: Option<i64> = row.get(4)?;
-                    Ok(DocumentState {
-                        freshness: row.get(0)?,
-                        // Empty is the migration sentinel. A newly parsed session
-                        // stores `{}` even when no turn named a model.
-                        derived: row.get::<_, i64>(1)? != 0 && !row.get::<_, String>(2)?.is_empty(),
-                        body_truncated: row.get::<_, i64>(3)? != 0,
-                        body_limit: body_limit.and_then(|limit| usize::try_from(limit).ok()),
-                        reader_version: row.get::<_, i64>(5)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(sql(&self.path))
-    }
-
-    fn update_metadata(&self, session: &SessionSummary) -> Result<()> {
-        let (kind, path, locator_id) = locator_parts(&session.locator);
-        let workspace = session
-            .workspace
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned());
-        let usage = session.usage;
-        self.conn
-            .execute(
-                "UPDATE docs
-                 SET locator_kind = ?3, locator_path = ?4, locator_id = ?5,
-                     title = ?6, workspace = ?7, updated = ?8,
-                     tokens_input = COALESCE(?9, tokens_input),
-                     tokens_output = COALESCE(?10, tokens_output),
-                     cost = COALESCE(?11, cost)
-                 WHERE source = ?1 AND session_id = ?2",
-                params![
-                    session.source.name(),
-                    session.id,
-                    kind,
-                    path.to_string_lossy(),
-                    locator_id,
-                    session.title,
-                    workspace,
-                    session.updated.unix_timestamp(),
-                    usage.map(|usage| i64::try_from(usage.input).unwrap_or(i64::MAX)),
-                    usage.map(|usage| i64::try_from(usage.output).unwrap_or(i64::MAX)),
-                    stored_cost(session.source, usage),
-                ],
+                 FROM docs",
             )
             .map_err(sql(&self.path))?;
-        Ok(())
-    }
-
-    fn replace_document(
-        &mut self,
-        session: &SessionSummary,
-        freshness: &str,
-        transcript: &Transcript,
-        max_body: Option<usize>,
-    ) -> Result<()> {
-        let (kind, path, locator_id) = locator_parts(&session.locator);
-        let workspace = session
-            .workspace
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned());
-        let usage = session.usage.or_else(|| transcript.usage());
-        let turns = i64::try_from(transcript.turns.len()).unwrap_or(i64::MAX);
-        let first_prompt = transcript.first_user_prompt().map(str::to_owned);
-        let searchable = transcript.searchable_text();
-        let (body, body_truncated) = truncate_body(&searchable, max_body);
-        let body_limit = max_body.map(|limit| i64::try_from(limit).unwrap_or(i64::MAX));
-        let model_usage = serde_json::to_string(&transcript.usage_by_model())?;
-        let tx = self.conn.transaction().map_err(sql(&self.path))?;
-        tx.execute(
-            "DELETE FROM body WHERE rowid IN (
-                 SELECT rowid FROM docs WHERE source = ?1 AND session_id = ?2
-             )",
-            params![session.source.name(), session.id],
-        )
-        .map_err(sql(&self.path))?;
-        tx.execute(
-            "DELETE FROM docs WHERE source = ?1 AND session_id = ?2",
-            params![session.source.name(), session.id],
-        )
-        .map_err(sql(&self.path))?;
-        tx.execute(
-            "INSERT INTO docs (
-                source, session_id, locator_kind, locator_path, locator_id,
-                freshness, title, workspace, updated, tokens_input, tokens_output,
-                cost, turns, first_prompt, model_usage, body_truncated, body_limit,
-                reader_version
-             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18
-             )",
-            params![
-                session.source.name(),
-                session.id,
-                kind,
-                path.to_string_lossy(),
-                locator_id,
-                freshness,
-                session.title,
-                workspace,
-                session.updated.unix_timestamp(),
-                usage.map(|usage| i64::try_from(usage.input).unwrap_or(i64::MAX)),
-                usage.map(|usage| i64::try_from(usage.output).unwrap_or(i64::MAX)),
-                stored_cost(session.source, usage),
-                turns,
-                first_prompt,
-                model_usage,
-                i64::from(body_truncated),
-                body_limit,
-                READER_VERSION,
-            ],
-        )
-        .map_err(sql(&self.path))?;
-        let rowid = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO body (rowid, text) VALUES (?1, ?2)",
-            params![rowid, body],
-        )
-        .map_err(sql(&self.path))?;
-        tx.commit().map_err(sql(&self.path))?;
-        Ok(())
-    }
-
-    fn prune_to(&mut self, max_bytes: u64) -> Result<usize> {
-        let mut removed = 0;
-        while self.indexed_body_bytes()? > max_bytes {
-            let oldest = self
-                .conn
-                .query_row(
-                    "SELECT docs.source, docs.session_id
-                     FROM docs JOIN body ON body.rowid = docs.rowid
-                     ORDER BY docs.updated, docs.rowid LIMIT 1",
-                    [],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )
-                .optional()
-                .map_err(sql(&self.path))?;
-            let Some((source, session_id)) = oldest else {
-                break;
-            };
-            self.remove_document(&source, &session_id)?;
-            removed += 1;
+        let rows = stmt
+            .query_map([], |row| {
+                let body_limit: Option<i64> = row.get(15)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    DocumentState {
+                        locator_kind: row.get(2)?,
+                        locator_path: row.get(3)?,
+                        locator_id: row.get(4)?,
+                        freshness: row.get(5)?,
+                        title: row.get(6)?,
+                        workspace: row.get(7)?,
+                        updated: row.get(8)?,
+                        tokens_input: row.get(9)?,
+                        tokens_output: row.get(10)?,
+                        cost: row.get(11)?,
+                        // Empty is the migration sentinel. A newly parsed session
+                        // stores `{}` even when no turn named a model.
+                        derived: row.get::<_, i64>(12)? != 0
+                            && !row.get::<_, String>(13)?.is_empty(),
+                        body_truncated: row.get::<_, i64>(14)? != 0,
+                        body_limit: body_limit.and_then(|limit| usize::try_from(limit).ok()),
+                        reader_version: row.get::<_, i64>(16)?,
+                    },
+                ))
+            })
+            .map_err(sql(&self.path))?;
+        let mut docs: HashMap<String, HashMap<String, DocumentState>> = HashMap::new();
+        for row in rows {
+            let (source, session_id, state) = row.map_err(sql(&self.path))?;
+            docs.entry(source).or_default().insert(session_id, state);
         }
+        Ok(docs)
+    }
+
+    fn flush_writes(
+        &mut self,
+        pending: &mut Vec<PendingWrite>,
+        vanished: &[(&str, &str)],
+    ) -> Result<usize> {
+        if pending.is_empty() && vanished.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction().map_err(sql(&self.path))?;
+        let mut removed = 0usize;
+        {
+            let mut update_meta = tx
+                .prepare_cached(
+                    "UPDATE docs
+                     SET locator_kind = ?3, locator_path = ?4, locator_id = ?5,
+                         title = ?6, workspace = ?7, updated = ?8,
+                         tokens_input = COALESCE(?9, tokens_input),
+                         tokens_output = COALESCE(?10, tokens_output),
+                         cost = COALESCE(?11, cost)
+                     WHERE source = ?1 AND session_id = ?2",
+                )
+                .map_err(sql(&self.path))?;
+            let mut find_rowid = tx
+                .prepare_cached("SELECT rowid FROM docs WHERE source = ?1 AND session_id = ?2")
+                .map_err(sql(&self.path))?;
+            let mut delete_body = tx
+                .prepare_cached("DELETE FROM body WHERE rowid = ?1")
+                .map_err(sql(&self.path))?;
+            let mut delete_doc = tx
+                .prepare_cached("DELETE FROM docs WHERE rowid = ?1")
+                .map_err(sql(&self.path))?;
+            let mut insert_doc = tx
+                .prepare_cached(
+                    "INSERT INTO docs (
+                        source, session_id, locator_kind, locator_path, locator_id,
+                        freshness, title, workspace, updated, tokens_input, tokens_output,
+                        cost, turns, first_prompt, model_usage, body_truncated, body_limit,
+                        reader_version, body_bytes
+                     ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                        ?15, ?16, ?17, ?18, ?19
+                     )",
+                )
+                .map_err(sql(&self.path))?;
+            let mut insert_body = tx
+                .prepare_cached("INSERT INTO body (rowid, text) VALUES (?1, ?2)")
+                .map_err(sql(&self.path))?;
+
+            for op in pending.iter() {
+                match op {
+                    PendingWrite::UpdateMetadata(update) => {
+                        update_meta
+                            .execute(params![
+                                update.source,
+                                update.session_id,
+                                update.locator_kind,
+                                update.locator_path,
+                                update.locator_id,
+                                update.title,
+                                update.workspace,
+                                update.updated,
+                                update.tokens_input,
+                                update.tokens_output,
+                                update.cost,
+                            ])
+                            .map_err(sql(&self.path))?;
+                    }
+                    PendingWrite::ReplaceDocument(doc) => {
+                        if let Some(old_rowid) = find_rowid
+                            .query_row(params![doc.source, doc.session_id], |row| {
+                                row.get::<_, i64>(0)
+                            })
+                            .optional()
+                            .map_err(sql(&self.path))?
+                        {
+                            delete_body
+                                .execute(params![old_rowid])
+                                .map_err(sql(&self.path))?;
+                            delete_doc
+                                .execute(params![old_rowid])
+                                .map_err(sql(&self.path))?;
+                        }
+                        insert_doc
+                            .execute(params![
+                                doc.source,
+                                doc.session_id,
+                                doc.locator_kind,
+                                doc.locator_path,
+                                doc.locator_id,
+                                doc.freshness,
+                                doc.title,
+                                doc.workspace,
+                                doc.updated,
+                                doc.tokens_input,
+                                doc.tokens_output,
+                                doc.cost,
+                                doc.turns,
+                                doc.first_prompt,
+                                doc.model_usage,
+                                i64::from(doc.body_truncated),
+                                doc.body_limit,
+                                READER_VERSION,
+                                doc.body_bytes,
+                            ])
+                            .map_err(sql(&self.path))?;
+                        let rowid = tx.last_insert_rowid();
+                        insert_body
+                            .execute(params![rowid, doc.body])
+                            .map_err(sql(&self.path))?;
+                    }
+                }
+            }
+
+            for &(source, session_id) in vanished {
+                if let Some(old_rowid) = find_rowid
+                    .query_row(params![source, session_id], |row| row.get::<_, i64>(0))
+                    .optional()
+                    .map_err(sql(&self.path))?
+                {
+                    delete_body
+                        .execute(params![old_rowid])
+                        .map_err(sql(&self.path))?;
+                    delete_doc
+                        .execute(params![old_rowid])
+                        .map_err(sql(&self.path))?;
+                    removed += 1;
+                }
+            }
+        }
+        tx.commit().map_err(sql(&self.path))?;
+        pending.clear();
         Ok(removed)
     }
 
+    fn prune_to(&mut self, max_bytes: u64) -> Result<usize> {
+        let (total_bytes, null_count): (i64, i64) = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(body_bytes), 0), COUNT(*) - COUNT(body_bytes) FROM docs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(sql(&self.path))?;
+        let total_bytes = u64::try_from(total_bytes).unwrap_or(0);
+        let has_unmeasured = if null_count > 0 {
+            self.conn
+                .query_row(
+                    "SELECT EXISTS(
+                         SELECT 1
+                         FROM docs
+                         JOIN body ON body.rowid = docs.rowid
+                         WHERE docs.body_bytes IS NULL
+                     )",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(sql(&self.path))?
+                != 0
+        } else {
+            false
+        };
+        if !has_unmeasured && total_bytes <= max_bytes {
+            return Ok(0);
+        }
+
+        let tx = self.conn.transaction().map_err(sql(&self.path))?;
+        if has_unmeasured {
+            tx.execute(
+                "UPDATE docs
+                 SET body_bytes = (
+                     SELECT length(CAST(body.text AS BLOB))
+                     FROM body
+                     WHERE body.rowid = docs.rowid
+                 )
+                 WHERE body_bytes IS NULL
+                   AND EXISTS (SELECT 1 FROM body WHERE body.rowid = docs.rowid)",
+                [],
+            )
+            .map_err(sql(&self.path))?;
+        }
+
+        let total_bytes: i64 = tx
+            .query_row("SELECT COALESCE(SUM(body_bytes), 0) FROM docs", [], |row| {
+                row.get(0)
+            })
+            .map_err(sql(&self.path))?;
+        let mut remaining = u64::try_from(total_bytes).unwrap_or(0);
+        if remaining <= max_bytes {
+            tx.commit().map_err(sql(&self.path))?;
+            return Ok(0);
+        }
+
+        let mut to_remove = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT rowid, body_bytes
+                     FROM docs
+                     WHERE body_bytes IS NOT NULL
+                     ORDER BY updated, rowid",
+                )
+                .map_err(sql(&self.path))?;
+            let mut rows = stmt.query([]).map_err(sql(&self.path))?;
+            while remaining > max_bytes {
+                let Some(row) = rows.next().map_err(sql(&self.path))? else {
+                    break;
+                };
+                let rowid: i64 = row.get(0).map_err(sql(&self.path))?;
+                let bytes: i64 = row.get(1).map_err(sql(&self.path))?;
+                to_remove.push(rowid);
+                remaining = remaining.saturating_sub(u64::try_from(bytes).unwrap_or(0));
+            }
+        }
+
+        if !to_remove.is_empty() {
+            let mut delete_body = tx
+                .prepare_cached("DELETE FROM body WHERE rowid = ?1")
+                .map_err(sql(&self.path))?;
+            let mut delete_doc = tx
+                .prepare_cached("DELETE FROM docs WHERE rowid = ?1")
+                .map_err(sql(&self.path))?;
+            for &rowid in &to_remove {
+                delete_body
+                    .execute(params![rowid])
+                    .map_err(sql(&self.path))?;
+                delete_doc
+                    .execute(params![rowid])
+                    .map_err(sql(&self.path))?;
+            }
+        }
+        tx.commit().map_err(sql(&self.path))?;
+        Ok(to_remove.len())
+    }
+
+    #[cfg(test)]
     fn indexed_body_bytes(&self) -> Result<u64> {
         let bytes: i64 = self
             .conn
@@ -904,39 +1212,6 @@ impl Index {
             )
             .map_err(sql(&self.path))?;
         Ok(u64::try_from(bytes).unwrap_or(0))
-    }
-
-    fn indexed_keys(&self) -> Result<Vec<(String, String)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT source, session_id FROM docs")
-            .map_err(sql(&self.path))?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(sql(&self.path))?;
-        let mut keys = Vec::new();
-        for row in rows {
-            keys.push(row.map_err(sql(&self.path))?);
-        }
-        Ok(keys)
-    }
-
-    fn remove_document(&mut self, source: &str, session_id: &str) -> Result<()> {
-        let tx = self.conn.transaction().map_err(sql(&self.path))?;
-        tx.execute(
-            "DELETE FROM body WHERE rowid IN (
-                 SELECT rowid FROM docs WHERE source = ?1 AND session_id = ?2
-             )",
-            params![source, session_id],
-        )
-        .map_err(sql(&self.path))?;
-        tx.execute(
-            "DELETE FROM docs WHERE source = ?1 AND session_id = ?2",
-            params![source, session_id],
-        )
-        .map_err(sql(&self.path))?;
-        tx.commit().map_err(sql(&self.path))?;
-        Ok(())
     }
 }
 
@@ -975,6 +1250,9 @@ fn migrate_docs(conn: &Connection, path: &Path) -> Result<()> {
         ("body_limit", "INTEGER"),
         // 0 marks a row written before reader versioning; it is reparsed once.
         ("reader_version", "INTEGER NOT NULL DEFAULT 0"),
+        // NULL marks a migrated or externally inserted row whose UTF-8 body
+        // byte length is backfilled from `body` once before byte-cap pruning.
+        ("body_bytes", "INTEGER"),
     ] {
         if !present.contains(name) {
             conn.execute_batch(&format!("ALTER TABLE docs ADD COLUMN {name} {sql_type}"))
@@ -1033,6 +1311,49 @@ fn needs_reindex_for_body_limit(state: &DocumentState, max_body: Option<usize>) 
     }
 }
 
+fn metadata_update(existing: &DocumentState, session: &SessionSummary) -> Option<MetadataUpdate> {
+    let (locator_kind, path, locator_id) = locator_parts(&session.locator);
+    let locator_path = path.to_string_lossy();
+    let workspace = session
+        .workspace
+        .as_ref()
+        .map(|path| path.to_string_lossy());
+    let updated = session.updated.unix_timestamp();
+    let usage = session.usage;
+    let tokens_input = usage.map(|usage| i64::try_from(usage.input).unwrap_or(i64::MAX));
+    let tokens_output = usage.map(|usage| i64::try_from(usage.output).unwrap_or(i64::MAX));
+    // SQLite binds NaN as NULL, so COALESCE(?11, cost) leaves `cost` unchanged.
+    let cost = stored_cost(session.source, usage).filter(|cost| !cost.is_nan());
+
+    let unchanged = existing.locator_kind == locator_kind
+        && existing.locator_path == locator_path.as_ref()
+        && existing.locator_id.as_deref() == locator_id
+        && existing.title == session.title
+        && existing.workspace.as_deref() == workspace.as_deref()
+        && existing.updated == updated
+        && tokens_input.is_none_or(|input| existing.tokens_input == Some(input))
+        && tokens_output.is_none_or(|output| existing.tokens_output == Some(output))
+        && cost.is_none_or(|cost| existing.cost == Some(cost));
+
+    if unchanged {
+        return None;
+    }
+
+    Some(MetadataUpdate {
+        source: session.source.name(),
+        session_id: session.id.clone(),
+        locator_kind,
+        locator_path: locator_path.into_owned(),
+        locator_id: locator_id.map(str::to_owned),
+        title: session.title.clone(),
+        workspace: workspace.map(std::borrow::Cow::into_owned),
+        updated,
+        tokens_input,
+        tokens_output,
+        cost,
+    })
+}
+
 /// Keep FTS input valid UTF-8: byte caps must never split a character.
 fn truncate_body(text: &str, max_body: Option<usize>) -> (&str, bool) {
     let Some(limit) = max_body else {
@@ -1046,6 +1367,15 @@ fn truncate_body(text: &str, max_body: Option<usize>) -> (&str, bool) {
         end -= 1;
     }
     (&text[..end], true)
+}
+
+fn truncate_body_in_place(mut text: String, max_body: Option<usize>) -> (String, bool) {
+    let (prefix, truncated) = truncate_body(&text, max_body);
+    let len = prefix.len();
+    if truncated {
+        text.truncate(len);
+    }
+    (text, truncated)
 }
 
 fn merge_usage(total: &mut Usage, usage: Usage) {
@@ -1259,6 +1589,8 @@ mod tests {
             "model_usage".to_owned(),
             "body_truncated".to_owned(),
             "body_limit".to_owned(),
+            "reader_version".to_owned(),
+            "body_bytes".to_owned(),
         ])));
         assert_eq!(index.search("preserved", 1).unwrap()[0].session_id, "s");
     }
@@ -1867,5 +2199,675 @@ mod tests {
         assert!(index.search_keys("").unwrap().is_empty());
         assert!(index.search_keys("---").unwrap().is_empty());
         assert_eq!(index.search_keys("\"commonneedle").unwrap().len(), 5001);
+    }
+
+    #[test]
+    fn unchanged_refresh_skips_noop_metadata_writes_and_updates_only_changed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let mut index = Index::open(&path).unwrap();
+        let sources: Vec<Box<dyn Source>> = vec![
+            Box::new(FakeSource {
+                id: SourceId::Omp,
+                bodies: BTreeMap::from([
+                    ("a".to_owned(), "alpha prompt".to_owned()),
+                    ("b".to_owned(), "beta prompt".to_owned()),
+                ]),
+                usage: Some(Usage {
+                    input: 10,
+                    output: 20,
+                    cost: 0.4,
+                }),
+                model: Some("model-x".to_owned()),
+                fails: false,
+            }),
+            Box::new(FakeSource {
+                id: SourceId::Codex,
+                bodies: BTreeMap::from([("c".to_owned(), "gamma prompt".to_owned())]),
+                usage: None,
+                model: None,
+                fails: false,
+            }),
+        ];
+        let mut a = session(SourceId::Omp, "a", OffsetDateTime::UNIX_EPOCH);
+        a.workspace = Some(PathBuf::from("/workspace/a"));
+        let mut b = session(SourceId::Omp, "b", OffsetDateTime::UNIX_EPOCH);
+        b.workspace = Some(PathBuf::from("/workspace/b"));
+        let mut c = session(SourceId::Codex, "c", OffsetDateTime::UNIX_EPOCH);
+        c.usage = Some(Usage {
+            input: 7,
+            output: 9,
+            cost: 0.0,
+        });
+        let sessions = vec![a, b, c];
+
+        assert_eq!(index.refresh(&sessions, &sources).unwrap().reindexed, 3);
+        let total_bytes = index.indexed_body_bytes().unwrap();
+
+        let observer = Connection::open(&path).unwrap();
+        // Prime the observer's pager cache so PRAGMA data_version reflects commits.
+        let _: i64 = observer
+            .query_row("SELECT COUNT(*) FROM docs", [], |row| row.get(0))
+            .unwrap();
+        let data_version = || -> i64 {
+            observer
+                .query_row("PRAGMA data_version", [], |row| row.get(0))
+                .unwrap()
+        };
+        let total_changes = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT total_changes()", [], |row| row.get(0))
+                .unwrap()
+        };
+
+        let dv_before = data_version();
+        let changes_before = total_changes(&index.conn);
+        let unchanged = index.refresh(&sessions, &sources).unwrap();
+        assert_eq!(
+            (unchanged.reindexed, unchanged.removed, unchanged.failed),
+            (0, 0, 0)
+        );
+        assert_eq!(total_changes(&index.conn), changes_before);
+        assert_eq!(data_version(), dv_before);
+
+        let with_cap = index
+            .refresh_with(
+                &sessions,
+                &sources,
+                &RefreshOptions {
+                    max_bytes: Some(total_bytes),
+                    ..RefreshOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (with_cap.reindexed, with_cap.removed, with_cap.failed),
+            (0, 0, 0)
+        );
+        assert_eq!(total_changes(&index.conn), changes_before);
+        assert_eq!(data_version(), dv_before);
+
+        // Changing metadata on only one row writes exactly that one row and preserves
+        // its rowid and transcript-derived usage.
+        let rowid_before: i64 = index
+            .conn
+            .query_row(
+                "SELECT rowid FROM docs WHERE source = 'omp' AND session_id = 'a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut updated = sessions;
+        updated[0].title = Some("renamed alpha".to_owned());
+        let changes_before = total_changes(&index.conn);
+        let stats = index.refresh(&updated, &sources).unwrap();
+        assert_eq!((stats.reindexed, stats.removed, stats.failed), (0, 0, 0));
+        assert_eq!(total_changes(&index.conn) - changes_before, 1);
+        assert!(data_version() > dv_before);
+        let rowid_after: i64 = index
+            .conn
+            .query_row(
+                "SELECT rowid FROM docs WHERE source = 'omp' AND session_id = 'a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rowid_after, rowid_before);
+        assert_eq!(
+            index.search("alpha", 1).unwrap()[0].title.as_deref(),
+            Some("renamed alpha")
+        );
+        assert_eq!(
+            index.usage().unwrap().get(SourceId::Omp, "a"),
+            Some(Usage {
+                input: 10,
+                output: 20,
+                cost: 0.4,
+            })
+        );
+    }
+
+    #[test]
+    fn refresh_batches_writes_without_holding_writer_lock_during_transcript_open() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct LockProbingSource {
+            db_path: PathBuf,
+            opens: AtomicUsize,
+        }
+
+        impl Source for LockProbingSource {
+            fn id(&self) -> SourceId {
+                SourceId::Omp
+            }
+
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+
+            fn list(&self) -> Result<Vec<SessionSummary>> {
+                Ok(Vec::new())
+            }
+
+            fn open(&self, locator: &Locator) -> Result<Transcript> {
+                let id = match locator {
+                    Locator::Row { id, .. } => id,
+                    Locator::File { .. } => unreachable!(),
+                };
+                // A concurrent writer must be able to begin an IMMEDIATE transaction
+                // without waiting while transcript I/O is in flight.
+                let probe = Connection::open(&self.db_path).unwrap();
+                probe.busy_timeout(Duration::ZERO).unwrap();
+                probe
+                    .execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
+                    .expect("index writer lock must not be held during source.open");
+                self.opens.fetch_add(1, Ordering::Relaxed);
+
+                let mut transcript = Transcript::new(id, SourceId::Omp);
+                let mut turn = Turn::new(Role::User);
+                turn.blocks.push(Block::text(format!("batched body {id}")));
+                transcript.push(turn);
+                Ok(transcript)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.db");
+        let mut index = Index::open(&db_path).unwrap();
+        // Exceed WRITE_BATCH_MAX_OPS so multiple batches flush mid-refresh.
+        let count = WRITE_BATCH_MAX_OPS + 35;
+        let sessions: Vec<SessionSummary> = (0..count)
+            .map(|i| {
+                session(
+                    SourceId::Omp,
+                    &format!("b-{i:04}"),
+                    OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(i64::try_from(i).unwrap()),
+                )
+            })
+            .collect();
+        let sources: Vec<Box<dyn Source>> = vec![Box::new(LockProbingSource {
+            db_path: db_path.clone(),
+            opens: AtomicUsize::new(0),
+        })];
+
+        let stats = index.refresh(&sessions, &sources).unwrap();
+        assert_eq!(stats.reindexed, count);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(index.stats().unwrap().docs, count);
+        assert_eq!(index.search("b-0150", 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn prune_to_preserves_exact_utf8_cap_empty_bodies_tie_order_and_indexed_plan() {
+        struct OptionalBodySource {
+            bodies: BTreeMap<String, String>,
+        }
+
+        impl Source for OptionalBodySource {
+            fn id(&self) -> SourceId {
+                SourceId::Omp
+            }
+
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+
+            fn list(&self) -> Result<Vec<SessionSummary>> {
+                Ok(Vec::new())
+            }
+
+            fn open(&self, locator: &Locator) -> Result<Transcript> {
+                let id = match locator {
+                    Locator::Row { id, .. } => id,
+                    Locator::File { .. } => unreachable!(),
+                };
+                let mut transcript = Transcript::new(id, SourceId::Omp);
+                if let Some(body) = self.bodies.get(id)
+                    && !body.is_empty()
+                {
+                    let mut turn = Turn::new(Role::User);
+                    turn.blocks.push(Block::text(body.clone()));
+                    transcript.push(turn);
+                }
+                Ok(transcript)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = Index::open(&dir.path().join("index.db")).unwrap();
+
+        // Confirm the eviction query uses docs_updated without temp B-tree sorting
+        // or scanning the FTS `body` table.
+        let plan: Vec<String> = index
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT rowid, body_bytes
+                 FROM docs
+                 WHERE body_bytes IS NOT NULL
+                 ORDER BY updated, rowid",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains("docs_updated"),
+            "expected docs_updated index scan, got: {joined}"
+        );
+        assert!(
+            !joined.contains("TEMP B-TREE"),
+            "eviction query must not sort in a temp B-tree: {joined}"
+        );
+        assert!(
+            !joined.contains("body"),
+            "eviction query must not scan FTS body table: {joined}"
+        );
+
+        let t0 = OffsetDateTime::UNIX_EPOCH;
+        let t1 = t0 + time::Duration::seconds(10);
+        let sources: Vec<Box<dyn Source>> = vec![Box::new(OptionalBodySource {
+            bodies: BTreeMap::from([
+                ("empty-oldest".to_owned(), String::new()), // 0 UTF-8 bytes
+                ("tie-1".to_owned(), "🦀🦀".to_owned()),    // 8 + '\n' = 9 UTF-8 bytes
+                ("tie-2".to_owned(), "ééé".to_owned()),     // 6 + '\n' = 7 UTF-8 bytes
+                ("tie-3".to_owned(), "abcd".to_owned()),    // 4 + '\n' = 5 UTF-8 bytes
+                ("newest".to_owned(), "xyz".to_owned()),    // 3 + '\n' = 4 UTF-8 bytes
+            ]),
+        })];
+        let sessions = vec![
+            session(SourceId::Omp, "empty-oldest", t0),
+            session(SourceId::Omp, "tie-1", t0),
+            session(SourceId::Omp, "tie-2", t0),
+            session(SourceId::Omp, "tie-3", t0),
+            session(SourceId::Omp, "newest", t1),
+        ];
+
+        // Total UTF-8 bytes = 0 + 9 + 7 + 5 + 4 = 25.
+        let stats = index
+            .refresh_with(
+                &sessions,
+                &sources,
+                &RefreshOptions {
+                    max_bytes: Some(25),
+                    ..RefreshOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(stats.removed, 0);
+        assert_eq!(index.indexed_body_bytes().unwrap(), 25);
+
+        // Cap of 16 bytes must evict empty-oldest (0) and tie-1 (9) in exact
+        // (updated, rowid) order, leaving tie-2 (7) + tie-3 (5) + newest (4) = 16.
+        let stats = index
+            .refresh_with(
+                &sessions,
+                &sources,
+                &RefreshOptions {
+                    max_bytes: Some(16),
+                    ..RefreshOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(stats.removed, 2);
+        assert_eq!(index.indexed_body_bytes().unwrap(), 16);
+        let remaining: Vec<String> = index
+            .conn
+            .prepare("SELECT session_id FROM docs ORDER BY updated, rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(remaining, ["tie-2", "tie-3", "newest"]);
+
+        // Cap of 15 bytes must evict tie-2 (7), leaving tie-3 (5) + newest (4) = 9.
+        let stats = index
+            .refresh_with(
+                &sessions[2..],
+                &sources,
+                &RefreshOptions {
+                    max_bytes: Some(15),
+                    ..RefreshOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(stats.removed, 1);
+        assert_eq!(index.indexed_body_bytes().unwrap(), 9);
+        let remaining: Vec<String> = index
+            .conn
+            .prepare("SELECT session_id FROM docs ORDER BY updated, rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(remaining, ["tie-3", "newest"]);
+
+        // Cap of 0 bytes leaves only empty bodies if any (here evicts all non-empty).
+        let stats = index
+            .refresh_with(
+                &sessions[3..],
+                &sources,
+                &RefreshOptions {
+                    max_bytes: Some(0),
+                    ..RefreshOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(stats.removed, 2);
+        assert_eq!(index.indexed_body_bytes().unwrap(), 0);
+        assert_eq!(index.stats().unwrap().docs, 0);
+
+        // With only a 0-byte doc and max_bytes = 0, nothing is evicted.
+        let stats = index
+            .refresh_with(
+                &sessions[..1],
+                &sources,
+                &RefreshOptions {
+                    max_bytes: Some(0),
+                    ..RefreshOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(stats.removed, 0);
+        assert_eq!(index.stats().unwrap().docs, 1);
+    }
+
+    #[test]
+    fn prune_to_backfills_pre_body_bytes_rows_once_without_reparsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        // Create a pre-body_bytes schema database (with valid reader_version = READER_VERSION)
+        // so rows should remain incremental without reparsing.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE docs (
+                    source TEXT NOT NULL, session_id TEXT NOT NULL, locator_kind TEXT NOT NULL,
+                    locator_path TEXT NOT NULL, locator_id TEXT, freshness TEXT NOT NULL,
+                    title TEXT, workspace TEXT, updated INTEGER NOT NULL,
+                    tokens_input INTEGER, tokens_output INTEGER, cost REAL,
+                    turns INTEGER, first_prompt TEXT, model_usage TEXT NOT NULL DEFAULT '{{}}',
+                    body_truncated INTEGER NOT NULL DEFAULT 0, body_limit INTEGER,
+                    reader_version INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE (source, session_id)
+                 );
+                 CREATE VIRTUAL TABLE body USING fts5(text);
+                 INSERT INTO docs VALUES (
+                    'omp', 'old', 'row', 'fixture.db', 'old', 'row:0',
+                    'session old', NULL, 0, NULL, NULL, NULL, 1, 'old body 🦀', '{{}}',
+                    0, NULL, {READER_VERSION}
+                 );
+                 INSERT INTO body(rowid, text) VALUES (1, 'old body 🦀');
+                 INSERT INTO docs VALUES (
+                    'omp', 'new', 'row', 'fixture.db', 'new', 'row:1000000000',
+                    'session new', NULL, 1, NULL, NULL, NULL, 1, 'keep me', '{{}}',
+                    0, NULL, {READER_VERSION}
+                 );
+                 INSERT INTO body(rowid, text) VALUES (2, 'keep me');"
+            ))
+            .unwrap();
+        }
+
+        let mut index = Index::open(&path).unwrap();
+        let failing_sources: Vec<Box<dyn Source>> = vec![Box::new(FakeSource {
+            id: SourceId::Omp,
+            bodies: BTreeMap::new(),
+            usage: None,
+            model: None,
+            // Would fail if any row were reparsed.
+            fails: true,
+        })];
+        let sessions = vec![
+            session(SourceId::Omp, "old", OffsetDateTime::UNIX_EPOCH),
+            session(
+                SourceId::Omp,
+                "new",
+                OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+            ),
+        ];
+
+        // First refresh with a generous max_bytes backfills body_bytes without reparsing.
+        let total = ("old body 🦀".len() + "keep me".len()) as u64;
+        let first = index
+            .refresh_with(
+                &sessions,
+                &failing_sources,
+                &RefreshOptions {
+                    max_bytes: Some(total),
+                    ..RefreshOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!((first.reindexed, first.removed, first.failed), (0, 0, 0));
+        let null_rows: i64 = index
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM docs WHERE body_bytes IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(null_rows, 0);
+
+        // Second identical refresh performs zero writes.
+        let changes_before: i64 = index
+            .conn
+            .query_row("SELECT total_changes()", [], |row| row.get(0))
+            .unwrap();
+        let second = index
+            .refresh_with(
+                &sessions,
+                &failing_sources,
+                &RefreshOptions {
+                    max_bytes: Some(total),
+                    ..RefreshOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!((second.reindexed, second.removed, second.failed), (0, 0, 0));
+        let changes_after: i64 = index
+            .conn
+            .query_row("SELECT total_changes()", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(changes_after, changes_before);
+
+        // Tighter cap evicts only the older migrated row without reparsing.
+        let pruned = index
+            .refresh_with(
+                &sessions,
+                &failing_sources,
+                &RefreshOptions {
+                    max_bytes: Some("keep me".len() as u64),
+                    ..RefreshOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!((pruned.reindexed, pruned.removed, pruned.failed), (0, 1, 0));
+        assert!(index.search("old", 10).unwrap().is_empty());
+        assert_eq!(index.search("keep", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn refresh_error_recovery_and_metadata_updated_order_hold_across_batches() {
+        struct SelectiveSource {
+            bodies: BTreeMap<String, String>,
+            fail_ids: HashSet<String>,
+        }
+
+        impl Source for SelectiveSource {
+            fn id(&self) -> SourceId {
+                SourceId::Omp
+            }
+
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+
+            fn list(&self) -> Result<Vec<SessionSummary>> {
+                Ok(Vec::new())
+            }
+
+            fn open(&self, locator: &Locator) -> Result<Transcript> {
+                let id = match locator {
+                    Locator::Row { id, .. } => id.as_str(),
+                    Locator::File { path } => path.file_stem().unwrap().to_str().unwrap(),
+                };
+                if self.fail_ids.contains(id) {
+                    return Err(Error::Unsupported {
+                        agent: SourceId::Omp,
+                        what: "simulated read failure",
+                    });
+                }
+                let mut transcript = Transcript::new(id, SourceId::Omp);
+                let mut turn = Turn::new(Role::User);
+                turn.blocks.push(Block::text(
+                    self.bodies.get(id).cloned().unwrap_or_default(),
+                ));
+                transcript.push(turn);
+                Ok(transcript)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = Index::open(&dir.path().join("index.db")).unwrap();
+
+        // Populate across more than one batch.
+        let initial_count = WRITE_BATCH_MAX_OPS + 12;
+        let mut bodies = BTreeMap::new();
+        let mut initial_sessions = Vec::with_capacity(initial_count);
+        for i in 0..initial_count {
+            let id = format!("s-{i:04}");
+            bodies.insert(id.clone(), format!("initial content {id}"));
+            initial_sessions.push(session(
+                SourceId::Omp,
+                &id,
+                OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(i64::try_from(i).unwrap()),
+            ));
+        }
+        let initial_sources: Vec<Box<dyn Source>> = vec![Box::new(SelectiveSource {
+            bodies: bodies.clone(),
+            fail_ids: HashSet::new(),
+        })];
+        assert_eq!(
+            index
+                .refresh(&initial_sessions, &initial_sources)
+                .unwrap()
+                .reindexed,
+            initial_count
+        );
+
+        // Next refresh: drop s-0000 (vanished), fail reindex on changed s-0001
+        // (must keep old indexed content), succeed reindex on changed s-0002,
+        // update title on unchanged s-0003, fail brand-new s-new-fail, and
+        // include a session whose source is missing.
+        let mut next_sessions = initial_sessions[1..].to_vec();
+        next_sessions[0].updated += time::Duration::seconds(1000); // s-0001 changed -> fails open
+        next_sessions[1].updated += time::Duration::seconds(1000); // s-0002 changed -> succeeds
+        next_sessions[2].title = Some("edited title".to_owned()); // s-0003 metadata-only
+        next_sessions.push(session(
+            SourceId::Omp,
+            "s-new-fail",
+            OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(2000),
+        ));
+        next_sessions.push(session(
+            SourceId::Claude,
+            "missing-source",
+            OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(2000),
+        ));
+        bodies.insert("s-0002".to_owned(), "updated marker two".to_owned());
+        let next_sources: Vec<Box<dyn Source>> = vec![Box::new(SelectiveSource {
+            bodies,
+            fail_ids: HashSet::from(["s-0001".to_owned(), "s-new-fail".to_owned()]),
+        })];
+
+        let stats = index.refresh(&next_sessions, &next_sources).unwrap();
+        assert_eq!(stats.reindexed, 1);
+        assert_eq!(stats.removed, 1);
+        assert_eq!(stats.failed, 3);
+        assert!(index.search("s-0000", 5).unwrap().is_empty());
+        assert_eq!(index.search("s-0001", 5).unwrap().len(), 1);
+        assert_eq!(index.search("updated marker two", 5).unwrap().len(), 1);
+        assert_eq!(
+            index.search("s-0003", 5).unwrap()[0].title.as_deref(),
+            Some("edited title")
+        );
+        let sum_recorded: i64 = index
+            .conn
+            .query_row("SELECT SUM(body_bytes) FROM docs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            u64::try_from(sum_recorded).unwrap(),
+            index.indexed_body_bytes().unwrap()
+        );
+
+        // Verify metadata-only `updated` changes on file sessions are flushed before pruning.
+        let file_dir = tempfile::tempdir().unwrap();
+        let file_a = file_dir.path().join("file_a.jsonl");
+        let file_b = file_dir.path().join("file_b.jsonl");
+        std::fs::write(&file_a, "a").unwrap();
+        std::fs::write(&file_b, "b").unwrap();
+        let mut file_index = Index::open(&file_dir.path().join("index.db")).unwrap();
+        let file_sources: Vec<Box<dyn Source>> = vec![Box::new(SelectiveSource {
+            bodies: BTreeMap::from([
+                ("file_a".to_owned(), "keep alpha".to_owned()),
+                ("file_b".to_owned(), "drop bravo".to_owned()),
+            ]),
+            fail_ids: HashSet::new(),
+        })];
+        let mut sa = SessionSummary::new(
+            "file_a".to_owned(),
+            SourceId::Omp,
+            OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10),
+            Locator::File { path: file_a },
+        );
+        let sb = SessionSummary::new(
+            "file_b".to_owned(),
+            SourceId::Omp,
+            OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(20),
+            Locator::File { path: file_b },
+        );
+        assert_eq!(
+            file_index
+                .refresh(&[sa.clone(), sb.clone()], &file_sources)
+                .unwrap()
+                .reindexed,
+            2
+        );
+        // Bump file_a's metadata updated timestamp past file_b without modifying the file.
+        sa.updated = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(30);
+        let pruned = file_index
+            .refresh_with(
+                &[sa, sb],
+                &file_sources,
+                &RefreshOptions {
+                    max_bytes: Some(("keep alpha".len() + 1) as u64),
+                    ..RefreshOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(pruned.reindexed, 0);
+        assert_eq!(pruned.removed, 1);
+        assert_eq!(file_index.search("alpha", 5).unwrap().len(), 1);
+        assert!(file_index.search("bravo", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn duplicate_session_keys_in_one_refresh_stay_consistent_in_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = Index::open(&dir.path().join("index.db")).unwrap();
+        let sources = vec![source(SourceId::Omp, &[("dup", "duplicate payload")])];
+        let first = session(SourceId::Omp, "dup", OffsetDateTime::UNIX_EPOCH);
+        let mut second = first.clone();
+        second.title = Some("final title".to_owned());
+
+        let stats = index.refresh(&[first, second], &sources).unwrap();
+        assert_eq!(stats.reindexed, 1);
+        assert_eq!(index.stats().unwrap().docs, 1);
+        let hits = index.search("duplicate", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title.as_deref(), Some("final title"));
     }
 }
