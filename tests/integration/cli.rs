@@ -11,6 +11,7 @@ fn run(home: &Path, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_llm-sessions"))
         .args(arguments)
         .env("HOME", home)
+        .env_remove("T3CODE_HOME")
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_STATE_HOME", home.join(".local/state"))
         .env("XDG_CACHE_HOME", home.join(".cache"))
@@ -29,6 +30,39 @@ fn ok(home: &Path, arguments: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn t3_discovery_keeps_instances_separate_and_settings_private() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let args = ["sources", "--t3", "--json"];
+    assert_eq!(ok(home, &args).trim(), "[]");
+    assert!(!home.join(".t3").exists());
+    let data = home.join(".t3/userdata");
+    let root = data.join(concat!(
+        "providers/antigravity/",
+        "c1a9e44a482971b672b7f9a0ef35dad8f943f7d5bc73859a9de21eb7db7dc810/antigravity-acp"
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let settings = data.join("settings.json");
+    let config = json!({"providerInstances": {
+        "agy_work": {"driver":"antigravity","enabled":true,"config":{"key":"private"}},
+        "agy_other": {"driver":"antigravity","enabled":false},
+        "custom": {"driver":"acpRegistry"}
+    }});
+    fs::write(&settings, config.to_string()).unwrap();
+    let rows: Value = serde_json::from_str(&ok(home, &args)).unwrap();
+    assert_eq!(rows[0]["enabled"], false);
+    assert!(rows[0]["root"].is_null());
+    assert_eq!(rows[1]["root"], json!(root));
+    assert_eq!(rows[2]["driver"], "acpRegistry");
+    assert!(!rows.to_string().contains("private"));
+    assert!(!ok(home, &["sources", "--json"]).contains("agy_work"));
+    fs::write(settings, r#"{"providerInstances":"private"}"#).unwrap();
+    let output = run(home, &args);
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("private"));
 }
 
 fn omp_session(home: &Path, id: &str, text: &str) {

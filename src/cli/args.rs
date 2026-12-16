@@ -180,6 +180,9 @@ pub struct HostsArgs {
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct SourcesArgs {
+    /// Discover T3 Code provider instances instead of scanning local stores.
+    #[arg(long)]
+    pub t3: bool,
     /// Emit agent, sessions (or error), seconds, and roots as JSON.
     #[arg(long)]
     pub json: bool,

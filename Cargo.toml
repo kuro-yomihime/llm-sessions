@@ -40,9 +40,9 @@ default = ["serve", "http", "dashboard"]
 # `llm-sessions serve`: the read-only HTTP/WebSocket API. Pulls in tokio and
 # axum; `--no-default-features` builds the TUI and CLI without them, and CI
 # keeps that lean build green.
-serve = ["dep:axum", "dep:tokio", "dep:sha2", "clap/env"]
+serve = ["dep:axum", "dep:tokio", "clap/env"]
 # Federation and agent gateway clients; independent of the HTTP server.
-http = ["dep:reqwest", "dep:tungstenite", "dep:base64", "dep:sha2", "dep:ed25519-dalek"]
+http = ["dep:reqwest", "dep:tungstenite", "dep:base64", "dep:ed25519-dalek"]
 # `serve --dashboard`: a single self-contained web page (assets/
 # dashboard.html, ~180 KB with its fonts) compiled into the binary. No
 # dependency of its own; leave it out to drop the page from the binary.
@@ -72,7 +72,7 @@ reqwest = { version = "0.13", optional = true, default-features = false, feature
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = { version = "0.10", optional = true }
+sha2 = "0.10"
 thiserror = "2"
 tempfile = "3"
 tokio = { version = "1", optional = true, features = [

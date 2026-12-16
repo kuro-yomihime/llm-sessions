@@ -82,11 +82,17 @@ llm-sessions serve --token <t>   # HTTP/WebSocket API; --allow-insert also takes
 llm-sessions keys                # scoped API keys: create|revoke|remove (api-keys.json)
 llm-sessions hosts               # remote hosts, pinned origins, transports (--json)
 llm-sessions sources             # this machine's stores and scan costs (--json)
+llm-sessions sources --t3        # T3 Code provider instances (--json)
 llm-sessions doctor              # diagnostics (--json)
 llm-sessions warnings            # silenced warnings; silence|unsilence <text>
 llm-sessions completions bash
 llm-sessions man
 ```
+
+`sources --t3` lists configured T3 Code instances and their enabled state
+from `$T3CODE_HOME/userdata/settings.json` (default `~/.t3/userdata/settings.json`).
+It reports existing Antigravity ACP directories separately for each profile.
+Discovery does not run providers, import conversations or change the normal scan.
 
 `--read-only` blocks every write: archiving, indexing, host edits, origin init,
 bookmarks, sending messages, tmux focus.
