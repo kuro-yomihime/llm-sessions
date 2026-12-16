@@ -53,6 +53,14 @@ fn materialise_sql(home: &Path) {
         ("kilo.sql", ".local/share/kilo/kilo.db"),
         ("copilot.sql", ".copilot/session-store.db"),
         ("hermes.sql", ".hermes/state.db"),
+        (
+            "agy.sql",
+            ".gemini/antigravity-cli/conversation_summaries.db",
+        ),
+        (
+            "agy-body.sql",
+            ".gemini/antigravity-cli/conversations/11111111-1111-4111-8111-111111111111.db",
+        ),
     ] {
         let path = home.join(relative);
         fs::create_dir_all(path.parent().expect("parent")).expect("create");
@@ -452,6 +460,11 @@ fn indexed_corpus_reads_back_for_every_source() {
     let hits = index.search("directory", 50).expect("search read side");
     assert!(
         hits.iter()
+            .any(|hit| hit.source == llm_sessions::model::SourceId::Agy),
+        "the corpus's agy body must be searchable"
+    );
+    assert!(
+        hits.iter()
             .any(|hit| hit.source == llm_sessions::model::SourceId::OpenClaw),
         "the corpus's OpenClaw body must be searchable"
     );
@@ -588,6 +601,7 @@ fn remote_listing_sql_round_trips_every_sql_source() {
     assert_eq!(
         checked,
         [
+            llm_sessions::SourceId::Agy,
             llm_sessions::SourceId::Copilot,
             llm_sessions::SourceId::OpenCode,
             llm_sessions::SourceId::Kilo,
