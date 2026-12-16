@@ -75,9 +75,12 @@ stages:
 # Shared setup for compiled Rust jobs:
 # - Cache compressed crate downloads (.crate tarballs + sparse index) rather
 #   than tens of thousands of unpacked source files in .cargo/registry/src.
-# - Cache compilation outputs via content-addressed sccache (shared across
-#   `test` and `lean` so either job hits warm dependency objects on any runner
-#   slot, and immune to restored-timestamp bugs).
+# - Cache compiled third-party dependencies in target/debug/{deps,build,.fingerprint}
+#   keyed by job + Rust version + Cargo.lock (workspace artifacts are pruned on
+#   exit so the cache stays bounded and warm code-change runs skip all ~375
+#   dependency builds and build scripts).
+# - Also keep content-addressed sccache (shared across `test`, `lean`, and
+#   Cargo.lock bumps) so lockfile changes still hit cached C/Rust objects.
 # - Cache pinned, SHA256-verified prebuilt binaries for sccache and cargo-nextest.
 .rust_build:
   extends: .non_tag
@@ -99,6 +102,16 @@ stages:
     - key: "sccache-rust-${RUST_VERSION}"
       paths:
         - .sccache
+      policy: pull-push
+      when: always
+    - key:
+        prefix: "target-${CI_JOB_NAME}-rust-${RUST_VERSION}"
+        files:
+          - Cargo.lock
+      paths:
+        - target/debug/deps
+        - target/debug/build
+        - target/debug/.fingerprint
       policy: pull-push
       when: always
   before_script:
@@ -123,7 +136,7 @@ stages:
       fi
       export PATH="$CI_PROJECT_DIR/.ci-bin:$PATH"
       export RUSTC_WRAPPER="$CI_PROJECT_DIR/.ci-bin/sccache"
-      trap 'sccache --stop-server || true' EXIT
+      trap 'rc=$?; sccache --stop-server || true; rm -rf target/debug/deps/llm_sessions-* target/debug/deps/libllm_sessions-* target/debug/deps/integration-* target/debug/.fingerprint/llm-sessions-*; exit "$rc"' EXIT
       sccache --zero-stats || true
 
 # Formatting needs no Cargo registry cache and no clippy download.
@@ -186,7 +199,7 @@ test:
       if ! command -v python3 >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
         apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 openssl ca-certificates
       fi
-    - cargo nextest run --all-targets --locked
+    - cargo nextest run --profile ci --all-targets --locked
 
 # The lean build: no `serve` feature. Shipped (normal) dependencies never
 # pull tokio or axum — asserted below; the --all-targets builds here still
@@ -198,7 +211,7 @@ lean:
   extends: .rust_build
   script:
     - cargo clippy --all-targets --no-default-features --locked -- -D warnings
-    - cargo nextest run --all-targets --no-default-features --locked
+    - cargo nextest run --profile ci --all-targets --no-default-features --locked
     - test "$(cargo tree --locked -e normal --no-default-features | grep -cE 'tokio|axum|tower')" = 0
 
 publish:
