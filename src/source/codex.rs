@@ -19,8 +19,8 @@ use crate::model::{
     Usage,
 };
 use crate::source::{
-    RemoteLayout, Source, clean_title, file_locator, from_unix_secs, mtime, parse_rfc3339,
-    read_first_line, read_records, str_field,
+    RemoteLayout, Source, clean_title, file_locator, from_unix_secs, parse_rfc3339,
+    read_first_line_with_meta, read_records, str_field,
 };
 use crate::storage::sqlite;
 
@@ -204,14 +204,13 @@ fn id_from_filename(path: &Path) -> Option<String> {
 }
 
 fn read_summary(path: &Path) -> Result<Option<SessionSummary>> {
-    let line = read_first_line(path, HEADER_CAP)?;
-    let Ok(record) = serde_json::from_slice::<serde_json::Value>(&line) else {
+    let sample = read_first_line_with_meta(path, HEADER_CAP)?;
+    let Ok(record) = serde_json::from_slice::<serde_json::Value>(&sample.head) else {
         return Ok(None);
     };
     // Modern rollouts wrap the header in `payload`; legacy ones inline it.
     let meta = record.get("payload").unwrap_or(&record);
 
-    let (updated, size) = mtime(path)?;
     let id = str_field(meta, "session_id")
         .or_else(|| str_field(meta, "id"))
         .or_else(|| id_from_filename(path));
@@ -226,11 +225,11 @@ fn read_summary(path: &Path) -> Result<Option<SessionSummary>> {
             .as_deref()
             .and_then(parse_rfc3339),
         model: str_field(meta, "model"),
-        size_bytes: Some(size),
+        size_bytes: Some(sample.size),
         ..SessionSummary::new(
             id,
             SourceId::Codex,
-            updated,
+            sample.updated,
             Locator::File {
                 path: path.to_path_buf(),
             },

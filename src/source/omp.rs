@@ -18,8 +18,8 @@ use crate::model::{
     Block, FileChange, Locator, Role, SessionSummary, SourceId, Transcript, Turn, Usage,
 };
 use crate::source::{
-    RemoteLayout, Source, clean_title, file_locator, flatten_text, head_records, mtime,
-    parse_rfc3339, read_head, read_records, str_field,
+    RemoteLayout, Source, clean_title, file_locator, flatten_text, head_records, parse_rfc3339,
+    read_head_with_meta, read_records, str_field,
 };
 
 /// Enough for the optional 256-byte title slot plus the header line.
@@ -131,11 +131,11 @@ impl Source for Omp {
 }
 
 fn read_summary(path: &Path) -> Result<Option<SessionSummary>> {
-    let head = read_head(path, HEAD_BYTES)?;
+    let sample = read_head_with_meta(path, HEAD_BYTES)?;
     // A physical 256-byte `type:"title"` slot may precede the logical header.
     let mut slot_title = None;
     let mut header = None;
-    for record in head_records(&head) {
+    for record in head_records(&sample.head) {
         match record.get("type").and_then(serde_json::Value::as_str) {
             Some("title") => slot_title = str_field(&record, "title"),
             Some("session") => {
@@ -149,7 +149,6 @@ fn read_summary(path: &Path) -> Result<Option<SessionSummary>> {
         return Ok(None);
     };
 
-    let (updated, size) = mtime(path)?;
     let id = str_field(&header, "id").unwrap_or_else(|| stem(path));
     Ok(Some(SessionSummary {
         recorded_cwd: str_field(&header, "cwd").map(PathBuf::from),
@@ -161,11 +160,11 @@ fn read_summary(path: &Path) -> Result<Option<SessionSummary>> {
             .as_deref()
             .and_then(parse_rfc3339),
         parent: str_field(&header, "parentSession"),
-        size_bytes: Some(size),
+        size_bytes: Some(sample.size),
         ..SessionSummary::new(
             id,
             SourceId::Omp,
-            updated,
+            sample.updated,
             Locator::File {
                 path: path.to_path_buf(),
             },
