@@ -329,6 +329,18 @@ llm-sessions keys revoke <id>    # takes effect immediately without restarting s
 | `POST /v1/sessions/<id>/messages` | server `--token` | `--allow-insert` only: `{"message": "…"}` sends one message as `i` does; `202` with a delivery record |
 | `/v1/deliveries`, `/v1/deliveries/<id>` | server `--token` | `--allow-insert` only: every sent message, newest first, with `state` `pending`, `delivered` or `failed` |
 
+`/v1/stats` filters sessions by last update (`since`, inclusive). `byDay`
+assigns **all** reported usage for each session to its last update date
+(UTC unless `tz` sets a fixed offset, e.g. `tz=%2B02:00`). A session that
+started before `since` can contribute its entire history. This is **not
+daily spend**. The response describes this as `attribution.since` and
+`attribution.byDay` = `sessionUpdated`, `attribution.usage` = `wholeSession`.
+
+In totals and each breakdown, `priced` counts sessions reporting usage,
+including zero; `usageUnavailable` counts those without it. `usage` sums
+only reported values. If `priced` is zero, the zero totals are not a
+measurement. Stats use snapshot metadata only, never transcripts.
+
 - Read-only by default: no writes, no resume.
 - `--allow-insert` adds the one write above; it needs `--token` and is
   refused under `--read-only`. The message goes to a local session's own

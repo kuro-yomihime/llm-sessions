@@ -1,6 +1,7 @@
 //! The routes: GET only, plus the one WebSocket upgrade — and, only with
 //! `--allow-insert`, the message routes of [`super::insert`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -24,7 +25,7 @@ use tokio::sync::watch;
 use super::audit::{self, AuditHandle, AuditLog};
 use super::auth::{self, AuthMode, Principal};
 use super::cors;
-use super::poll::{FactsCache, Key, Snapshot, lock, metadata_only, policy_filter, status_now};
+use super::poll::{FactsCache, Key, Row, Snapshot, lock, policy_filter, status_now};
 use super::stream;
 use crate::catalog::loader::{self, Resolved, body_hits, guarded_scan};
 use crate::catalog::query::{self, Filters};
@@ -229,7 +230,7 @@ struct StatsQuery {
 struct Bucket {
     sessions: usize,
     live: usize,
-    priced: usize,
+    with_usage: usize,
     usage: Usage,
 }
 
@@ -240,7 +241,7 @@ impl Bucket {
             self.live += 1;
         }
         if let Some(usage) = usage {
-            self.priced += 1;
+            self.with_usage += 1;
             self.usage.input = self.usage.input.saturating_add(usage.input);
             self.usage.output = self.usage.output.saturating_add(usage.output);
             self.usage.cost += usage.cost;
@@ -248,7 +249,8 @@ impl Bucket {
     }
 }
 
-/// Aggregate activity and spend over the published snapshot (`stats:read`).
+/// Filter and group by last update, assigning whole-session usage to that
+/// day rather than estimating daily spend (`stats:read`).
 ///
 /// `byWorkspace` exposes filesystem paths, so it is included only when the
 /// caller also holds `sessions:metadata`; stats-only keys still receive
@@ -283,7 +285,9 @@ async fn stats(
     let mut archived = 0usize;
     let mut subagents = 0usize;
     let mut by_agent: HashMap<&'static str, Bucket> = HashMap::new();
-    let mut by_workspace: HashMap<String, Bucket> = HashMap::new();
+    let include_paths = principal.has_scope(Scope::SESSIONS_METADATA);
+    let mut by_workspace = HashMap::new();
+    let mut distinct_workspaces = std::collections::HashSet::new();
     let mut by_day: BTreeMap<String, Bucket> = BTreeMap::new();
 
     for session in snapshot
@@ -305,11 +309,18 @@ async fn stats(
             .entry(session.source.name())
             .or_default()
             .add(live, session.usage);
-        let ws = session.workspace.as_ref().map_or_else(
-            || "—".to_owned(),
-            |path| path.to_string_lossy().into_owned(),
-        );
-        by_workspace.entry(ws).or_default().add(live, session.usage);
+        let ws = session
+            .workspace
+            .as_deref()
+            .map_or_else(|| "—".into(), std::path::Path::to_string_lossy);
+        if include_paths {
+            by_workspace
+                .entry(ws)
+                .or_insert_with(Bucket::default)
+                .add(live, session.usage);
+        } else {
+            distinct_workspaces.insert(ws);
+        }
         let day = session.updated.to_offset(offset).date().to_string();
         by_day.entry(day).or_default().add(live, session.usage);
     }
@@ -317,9 +328,11 @@ async fn stats(
     let mut agents: Vec<_> = by_agent.into_iter().collect();
     agents.sort_by(|a, b| b.1.sessions.cmp(&a.1.sessions).then_with(|| a.0.cmp(b.0)));
 
-    let workspace_count = by_workspace.len();
-    let mut workspaces: Vec<_> = by_workspace.into_iter().collect();
-    workspaces.sort_by(|a, b| b.1.sessions.cmp(&a.1.sessions).then_with(|| a.0.cmp(&b.0)));
+    let workspace_count = if include_paths {
+        by_workspace.len()
+    } else {
+        distinct_workspaces.len()
+    };
 
     let days: Vec<_> = by_day
         .into_iter()
@@ -328,7 +341,8 @@ async fn stats(
             json!({
                 "day": day,
                 "sessions": bucket.sessions,
-                "priced": bucket.priced,
+                "priced": bucket.with_usage,
+                "usageUnavailable": bucket.sessions - bucket.with_usage,
                 "usage": bucket.usage,
             })
         })
@@ -337,6 +351,14 @@ async fn stats(
     let mut body = serde_json::Map::from_iter([
         ("serverTime".into(), json!(now())),
         ("tz".into(), json!(format_offset(offset))),
+        (
+            "attribution".into(),
+            json!({
+                "since": "sessionUpdated",
+                "byDay": "sessionUpdated",
+                "usage": "wholeSession",
+            }),
+        ),
         (
             "since".into(),
             json!(since.and_then(|at| at.format(&Rfc3339).ok())),
@@ -349,7 +371,8 @@ async fn stats(
                 "archived": archived,
                 "subagents": subagents,
                 "workspaces": workspace_count,
-                "priced": totals.priced,
+                "priced": totals.with_usage,
+                "usageUnavailable": totals.sessions - totals.with_usage,
                 "usage": totals.usage,
             }),
         ),
@@ -362,7 +385,8 @@ async fn stats(
                         "agent": agent,
                         "sessions": bucket.sessions,
                         "live": bucket.live,
-                        "priced": bucket.priced,
+                        "priced": bucket.with_usage,
+                        "usageUnavailable": bucket.sessions - bucket.with_usage,
                         "usage": bucket.usage,
                     }))
                     .collect::<Vec<_>>()
@@ -370,7 +394,9 @@ async fn stats(
         ),
         ("byDay".into(), json!(days)),
     ]);
-    if principal.has_scope(Scope::SESSIONS_METADATA) {
+    if include_paths {
+        let mut workspaces: Vec<_> = by_workspace.into_iter().collect();
+        workspaces.sort_by(|a, b| b.1.sessions.cmp(&a.1.sessions).then_with(|| a.0.cmp(&b.0)));
         body.insert(
             "byWorkspace".into(),
             json!(
@@ -380,7 +406,8 @@ async fn stats(
                         "workspace": workspace,
                         "sessions": bucket.sessions,
                         "live": bucket.live,
-                        "priced": bucket.priced,
+                        "priced": bucket.with_usage,
+                        "usageUnavailable": bucket.sessions - bucket.with_usage,
                         "usage": bucket.usage,
                     }))
                     .collect::<Vec<_>>()
@@ -459,6 +486,51 @@ fn parse_offset(text: &str) -> Option<time::UtcOffset> {
     time::UtcOffset::from_hms(sign * digits(hours)?, sign * digits(minutes)?, 0).ok()
 }
 
+/// Serialize borrowed rows before releasing their snapshot. Keep encoding
+/// failures on the API's JSON error path, not axum's plain-text fallback.
+fn json_response(value: &impl Serialize) -> Result<Response, ApiError> {
+    let body = serde_json::to_vec(value).map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionList<'a> {
+    server_time: String,
+    tz: String,
+    warnings: Vec<String>,
+    sessions: SessionRows<'a>,
+}
+
+struct SessionRows<'a> {
+    snapshot: &'a Snapshot,
+    filters: Filters<'a>,
+    limit: usize,
+    include_content: bool,
+}
+
+impl Serialize for SessionRows<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let rows = self
+            .snapshot
+            .sessions
+            .iter()
+            // Children resolve by id but never appear in listings.
+            .filter(|s| !s.subagent)
+            .filter_map(|s| {
+                // Use the same visible title for matching and output: even a
+                // bare-word probe must not reveal a conversation-derived title.
+                let title = s.title.as_deref().filter(|_| self.include_content);
+                if !query::eligible_with_title(s, &self.filters, title) {
+                    return None;
+                }
+                Some(Row::new(s, title, self.snapshot.status(s)))
+            })
+            .take(self.limit);
+        serializer.collect_seq(rows)
+    }
+}
+
 /// `list --json` over HTTP: the same grammar, visibility and order, plus
 /// `warnings` for any filter that cannot have meant what it says.
 async fn sessions(
@@ -466,7 +538,7 @@ async fn sessions(
     Extension(principal): Extension<Principal>,
     audit: Option<Extension<AuditHandle>>,
     Query(params): Query<ListQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let limit = match params.limit.as_deref() {
         None => DEFAULT_LIMIT,
         Some(text) => match text.parse::<usize>() {
@@ -554,52 +626,35 @@ async fn sessions(
             ));
         }
     }
-    let include_content = principal.has_scope(Scope::SESSIONS_READ);
-    let rows: Vec<_> = snapshot
-        .sessions
-        .iter()
-        // A subagent is a child of a session, never a row of its own; its
-        // id still resolves on the detail routes, as with `show`.
-        .filter(|s| !s.subagent)
-        .filter_map(|s| {
-            // Without `sessions:read`, strip conversation-derived titles BEFORE
-            // query matching so bare words cannot oracle-probe titles either.
-            let candidate = if include_content {
-                std::borrow::Cow::Borrowed(s)
-            } else {
-                std::borrow::Cow::Owned(metadata_only(s))
-            };
-            query::eligible(&candidate, &filters).then_some(candidate)
-        })
-        .take(limit)
-        .map(|s| serde_json::to_value(snapshot.row(&s)))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(Json(json!({
-        "serverTime": now(),
-        "tz": format_offset(offset),
-        "warnings": warnings,
-        "sessions": rows,
-    })))
+    json_response(&SessionList {
+        server_time: now(),
+        tz: format_offset(offset),
+        warnings,
+        sessions: SessionRows {
+            snapshot: &snapshot,
+            filters,
+            limit,
+            include_content: principal.has_scope(Scope::SESSIONS_READ),
+        },
+    })
 }
 
 /// The one session `id` names in a row set. `origin` and `source`, when a
 /// client sends them, narrow the pool first: federated rows can share an
 /// agent and id with a local one, and the collision is answered, never
 /// guessed.
-fn find(
-    sessions: &[SessionSummary],
+fn find<'a>(
+    sessions: &'a [SessionSummary],
     id: &str,
     origin: Option<&str>,
     source: Option<SourceId>,
-) -> Result<SessionSummary, ApiError> {
-    let pool: Vec<&SessionSummary> = sessions
+) -> Result<&'a SessionSummary, ApiError> {
+    let pool = sessions
         .iter()
         .filter(|s| origin.is_none_or(|want| s.origin_id.as_deref() == Some(want)))
-        .filter(|s| source.is_none_or(|want| s.source == want))
-        .collect();
+        .filter(|s| source.is_none_or(|want| s.source == want));
     match loader::resolve(pool, id) {
-        Resolved::One(session) => Ok(session.clone()),
+        Resolved::One(session) => Ok(session),
         Resolved::Missing => Err(ApiError::new(StatusCode::NOT_FOUND, "no such session")),
         Resolved::Ambiguous(candidates) => Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -645,13 +700,7 @@ pub(super) fn qualifiers(
     Ok((origin, source))
 }
 
-/// A detail read's id resolution. The poll snapshot answers first; a miss
-/// carrying both qualifiers — exactly what a discovery row hands a client —
-/// is retried against one fresh, policy-filtered discovery, so a row first
-/// seen through `/v1/federation/list` is readable before the next poll
-/// tick. A less-qualified miss stays a miss: only a read that already
-/// names its row pays for discovery, and the refreshed rows passed the
-/// same publication policy, so nothing hidden becomes readable.
+/// Insert and transcript workers need an owned row outside the snapshot.
 pub(super) async fn resolve(
     app: &Arc<App>,
     id: &str,
@@ -660,8 +709,28 @@ pub(super) async fn resolve(
     allow_discovery: bool,
 ) -> Result<SessionSummary, ApiError> {
     let snapshot = app.snapshot.borrow().clone();
+    resolve_in(app, &snapshot, id, origin, source, allow_discovery)
+        .await
+        .map(Cow::into_owned)
+}
+
+/// A detail read's id resolution. The poll snapshot answers first; a miss
+/// carrying both qualifiers — exactly what a discovery row hands a client —
+/// is retried against one fresh, policy-filtered discovery, so a row first
+/// seen through `/v1/federation/list` is readable before the next poll
+/// tick. A less-qualified miss stays a miss: only a read that already
+/// names its row pays for discovery, and the refreshed rows passed the
+/// same publication policy, so nothing hidden becomes readable.
+async fn resolve_in<'a>(
+    app: &Arc<App>,
+    snapshot: &'a Snapshot,
+    id: &str,
+    origin: Option<&str>,
+    source: Option<SourceId>,
+    allow_discovery: bool,
+) -> Result<Cow<'a, SessionSummary>, ApiError> {
     match find(&snapshot.sessions, id, origin, source) {
-        Ok(session) => Ok(session),
+        Ok(session) => Ok(Cow::Borrowed(session)),
         Err(miss) => {
             if !allow_discovery
                 || miss.status != StatusCode::NOT_FOUND
@@ -671,8 +740,6 @@ pub(super) async fn resolve(
                 return Err(miss);
             }
             let worker = app.clone();
-            let id = id.to_owned();
-            let origin = origin.unwrap().to_owned();
             // A discovery that itself failed is the answer, not a detail
             // to smooth over: its 503 or 500 reaches the client instead
             // of a miss that pretends the row is absent. A completed scan
@@ -683,7 +750,9 @@ pub(super) async fn resolve(
                 .await
                 .map_err(|e| ApiError::internal(format!("federation discovery panicked: {e}")))
                 .and_then(|scan| scan)?;
-            find(&scan.sessions, &id, Some(&origin), source)
+            find(&scan.sessions, id, origin, source)
+                .cloned()
+                .map(Cow::Owned)
         }
     }
 }
@@ -694,43 +763,44 @@ async fn session(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Query(params): Query<SessionQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let (origin, source) = qualifiers(&params)?;
     let snapshot = app.snapshot.borrow().clone();
-    let session = resolve(
+    let session = resolve_in(
         &app,
+        &snapshot,
         &id,
         origin.as_deref(),
         source,
         principal.is_server_privileged(),
     )
     .await?;
-    let display = if principal.has_scope(Scope::SESSIONS_READ) {
-        std::borrow::Cow::Borrowed(&session)
+    let (session, status) = if let Some(status) = snapshot.status(&session) {
+        (session, status)
     } else {
-        std::borrow::Cow::Owned(metadata_only(&session))
-    };
-    let mut row = snapshot.row(&display);
-    if row.status.is_none() {
-        let worker = app.clone();
-        let summary = session.clone();
-        let facts = tokio::task::spawn_blocking(move || {
-            worker.facts.get(&summary, || {
-                loader::open(&worker.home, &worker.adapters, &summary)
-            })
+        // Only an unwatched row needs to cross the blocking worker boundary.
+        let summary = session.into_owned();
+        let (summary, facts) = tokio::task::spawn_blocking(move || {
+            let facts = app.facts.get(&summary, || {
+                loader::open(&app.home, &app.adapters, &summary)
+            });
+            (summary, facts)
         })
         .await
-        .map_err(|e| ApiError::internal(format!("reading the transcript panicked: {e}")))?
-        .map_err(|e| {
+        .map_err(|e| ApiError::internal(format!("reading the transcript panicked: {e}")))?;
+        let facts = facts.map_err(|e| {
             // The error carries the session's path on this machine.
-            eprintln!("llm-sessions: opening {} failed: {e}", session.id);
+            eprintln!("llm-sessions: opening {} failed: {e}", summary.id);
             ApiError::internal("transcript unreadable")
         })?;
-        row.status = Some(status_now(session.liveness.is_running(), facts, &session));
-    }
-    Ok(Json(
-        serde_json::to_value(&row).map_err(|e| ApiError::internal(e.to_string()))?,
-    ))
+        let status = status_now(summary.liveness.is_running(), facts, &summary);
+        (Cow::Owned(summary), status)
+    };
+    let title = session
+        .title
+        .as_deref()
+        .filter(|_| principal.has_scope(Scope::SESSIONS_READ));
+    json_response(&Row::new(&session, title, Some(status)))
 }
 
 /// Normalized transcript plus `redacted`, reserved for a future redaction pass.
@@ -1774,6 +1844,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stats_assign_whole_sessions_to_the_local_update_day() {
+        let Harness {
+            app, tx, opened, ..
+        } = harness();
+        let cutoff = OffsetDateTime::parse("2025-01-03T22:00:00Z", &Rfc3339).unwrap();
+        let mut multi = row("multi");
+        multi.created = Some(cutoff - time::Duration::days(2));
+        multi.updated = cutoff;
+        multi.workspace = Some("/project".into());
+        multi.usage = Some(Usage {
+            input: 20,
+            output: 5,
+            cost: 0.25,
+        });
+        let mut old = multi.clone();
+        old.id = "excluded".into();
+        old.updated -= time::Duration::SECOND;
+        let mut zero = row("zero");
+        zero.updated = cutoff + time::Duration::DAY;
+        zero.usage = Some(Usage::default());
+        let mut missing = row("missing");
+        missing.updated = zero.updated + time::Duration::DAY;
+        let mut snap = snapshot("[]");
+        snap.sessions = vec![old, multi, zero, missing];
+        publish(&tx, snap);
+
+        let uri = "/v1/stats?since=2025-01-03T22:00:00Z&tz=%2B02:00";
+        let (status, body) = get(&app, uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["attribution"]["since"], "sessionUpdated");
+        assert_eq!(body["attribution"]["byDay"], "sessionUpdated");
+        assert_eq!(body["attribution"]["usage"], "wholeSession");
+        let totals = &body["totals"];
+        assert_eq!(totals["sessions"], 3);
+        assert_eq!(totals["workspaces"], 2);
+        assert_eq!(totals["priced"], 2);
+        assert_eq!(totals["usageUnavailable"], 1);
+        assert_eq!(body["byAgent"][0]["usageUnavailable"], 1);
+        assert_eq!(body["byWorkspace"][0]["usageUnavailable"], 1);
+        let days = &body["byDay"];
+        assert_eq!(days[2]["day"], "2025-01-04");
+        assert_eq!(days[2]["usage"], json!({"input":20,"output":5,"cost":0.25}));
+        assert_eq!(totals["usage"], days[2]["usage"]);
+        assert_eq!(days[1]["usage"], json!(Usage::default()));
+        assert_eq!(days[1]["usageUnavailable"], 0);
+        assert_eq!(days[0]["usage"], days[1]["usage"]);
+        assert_eq!(days[0]["usageUnavailable"], 1);
+        assert!(opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn title_visibility_applies_before_matching_and_limiting_rows() {
+        use crate::storage::keys::KeyStore;
+
+        let mut store = KeyStore::default();
+        let meta = store
+            .mint(
+                "metadata",
+                &[Scope::parse_known(Scope::SESSIONS_METADATA).unwrap()],
+                None,
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        let Harness { app, tx, .. } = harness_custom(
+            AuthMode::Enforced {
+                token: Some(TOKEN.into()),
+            },
+            Arc::new(WatchedKeys::static_store(store)),
+            Arc::new(AuditLog::disabled()),
+            &[],
+        );
+        let mut snap = snapshot("");
+        snap.sessions[0].title = Some("private Zürich bad:filter".into());
+        snap.sessions[1].workspace = Some("/work/Zürich".into());
+        tx.send(Arc::new(snap)).unwrap();
+
+        let auth = format!("Bearer {}", meta.plaintext);
+        let metadata = async |uri: &str| {
+            let response = call(&app, Method::GET, uri, Some(&auth)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        };
+        let uri = "/v1/sessions?q=codex%20Z%C3%9CRICH&limit=1";
+        let listing = metadata(uri).await;
+        assert_eq!(listing["sessions"][0]["id"], "dead-2");
+        assert_eq!(listing["sessions"][0].get("title"), Some(&json!(null)));
+        let full = get(&app, uri).await.1;
+        assert_eq!(full["sessions"][0]["id"], "live-1");
+        assert_eq!(full["sessions"][0]["title"], "private Zürich bad:filter");
+
+        let malformed = metadata("/v1/sessions?q=bad:filter").await;
+        assert_eq!(malformed["sessions"], json!([]));
+        assert_eq!(malformed["warnings"].as_array().unwrap().len(), 1);
+        for id in ["live-1", "dead-2", "live-1-child"] {
+            let uri = format!("/v1/sessions/{id}");
+            let redacted = metadata(&uri).await;
+            let (status, mut expected) = get(&app, &uri).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(expected["title"].is_string());
+            expected["title"] = json!(null);
+            assert_eq!(redacted, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn scoped_keys_gate_body_queries_workspace_paths_federation_and_bounded_audit() {
         use crate::storage::keys::{KeyStore, Scope};
 
@@ -1992,6 +2171,12 @@ mod tests {
             StatusCode::NOT_FOUND
         );
 
+        assert_eq!(
+            get_with("/v1/stats".into(), Some(meta.plaintext.clone()))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
         // `stats:read` alone omits `byWorkspace` paths; combined with
         // `sessions:metadata` includes `byWorkspace`.
         let (status, stats_only_body) =
@@ -2005,7 +2190,8 @@ mod tests {
         );
         let (status, full_stats) = get_with("/v1/stats".into(), Some(full.plaintext.clone())).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(full_stats.get("byWorkspace").is_some());
+        assert_eq!(full_stats["totals"], stats_only_body["totals"]);
+        assert_eq!(full_stats["byWorkspace"][0]["sessions"], 2);
 
         // Unauthenticated fallback 404s and `/v1/healthz` do not write to the audit log.
         assert_eq!(

@@ -13,7 +13,10 @@ use tokio::sync::{Notify, watch};
 use crate::catalog::loader::{Cached, Loader, Remote, body_hits};
 use crate::catalog::query::Query;
 use crate::error::Result;
-use crate::model::{SessionKey, SessionSummary, SourceId, Transcript};
+use crate::model::{
+    AccessRoute, Change, LiveOwner, Liveness, Locator, PathTrust, SessionKey, SessionSummary,
+    SourceId, Transcript, Usage,
+};
 use crate::runtime::live::{Activity, Fleet};
 use crate::runtime::status::{
     Facts, Settled, Status, WaitingReason, analyze, derive_status, settle,
@@ -56,13 +59,70 @@ impl From<Settled> for StatusBlock {
 
 /// A [`SessionSummary`] exactly as `list --json` prints it, plus `status`.
 ///
-/// Additive on purpose: serde ignores unknown fields, so a client that
-/// parses `list --json` output parses these rows unchanged.
+/// Borrow the wire fields so `title` can be null without copying paths,
+/// routes or conversation content. Keep in sync with `SessionSummary`.
 #[derive(Serialize)]
 pub(super) struct Row<'a> {
-    #[serde(flatten)]
-    pub summary: &'a SessionSummary,
-    pub status: Option<StatusBlock>,
+    id: &'a str,
+    source: SourceId,
+    origin_id: Option<&'a str>,
+    host: Option<&'a str>,
+    routes: &'a [AccessRoute],
+    workspace: Option<&'a std::path::Path>,
+    recorded_cwd: Option<&'a std::path::Path>,
+    trust: PathTrust,
+    title: Option<&'a str>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    created: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    updated: OffsetDateTime,
+    model: Option<&'a str>,
+    branch: Option<&'a str>,
+    parent: Option<&'a str>,
+    subagent: bool,
+    archived: bool,
+    usage: Option<&'a Usage>,
+    change: Option<&'a Change>,
+    size_bytes: Option<u64>,
+    locator: &'a Locator,
+    liveness: Liveness,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_owner: Option<&'a LiveOwner>,
+    status: Option<StatusBlock>,
+}
+
+impl<'a> Row<'a> {
+    pub fn new(
+        session: &'a SessionSummary,
+        title: Option<&'a str>,
+        status: Option<StatusBlock>,
+    ) -> Self {
+        Self {
+            id: &session.id,
+            source: session.source,
+            origin_id: session.origin_id.as_deref(),
+            host: session.origin_label.as_deref(),
+            routes: &session.routes,
+            workspace: session.workspace.as_deref(),
+            recorded_cwd: session.recorded_cwd.as_deref(),
+            trust: session.trust,
+            title,
+            created: session.created,
+            updated: session.updated,
+            model: session.model.as_deref(),
+            branch: session.branch.as_deref(),
+            parent: session.parent.as_deref(),
+            subagent: session.subagent,
+            archived: session.archived,
+            usage: session.usage.as_ref(),
+            change: session.change.as_ref(),
+            size_bytes: session.size_bytes,
+            locator: &session.locator,
+            liveness: session.liveness,
+            live_owner: session.live_owner.as_ref(),
+            status,
+        }
+    }
 }
 
 /// One tick's result. Never mutated after publishing.
@@ -87,11 +147,8 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn row<'a>(&self, session: &'a SessionSummary) -> Row<'a> {
-        Row {
-            summary: session,
-            status: self.statuses.get(&key(session)).copied(),
-        }
+    pub fn status(&self, session: &SessionSummary) -> Option<StatusBlock> {
+        self.statuses.get(&key(session)).copied()
     }
 
     pub fn watched_payload(&self, include_content: bool) -> &str {
@@ -104,23 +161,16 @@ impl Snapshot {
 
     /// Serialize `watched` into both the full and metadata-only stream payloads.
     pub fn set_watched(&mut self, watched: &[&SessionSummary]) {
-        let rows: Vec<Row> = watched.iter().map(|s| self.row(s)).collect();
+        let mut rows: Vec<_> = watched
+            .iter()
+            .map(|s| Row::new(s, s.title.as_deref(), self.status(s)))
+            .collect();
         self.watched = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_owned());
-        let projected: Vec<SessionSummary> = watched.iter().map(|s| metadata_only(s)).collect();
-        let meta_rows: Vec<Row> = projected.iter().map(|s| self.row(s)).collect();
-        self.watched_metadata =
-            serde_json::to_string(&meta_rows).unwrap_or_else(|_| "[]".to_owned());
+        for row in &mut rows {
+            row.title = None;
+        }
+        self.watched_metadata = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_owned());
     }
-}
-
-/// Project a [`SessionSummary`] onto content-free metadata by stripping
-/// `title` (some adapters populate it from conversation summaries or first
-/// prompts). Used for both query matching and serialization when a caller
-/// lacks `sessions:read`.
-pub(super) fn metadata_only(session: &SessionSummary) -> SessionSummary {
-    let mut projected = session.clone();
-    projected.title = None;
-    projected
 }
 
 /// Replace the published snapshot. Stream subscribers are woken only when
@@ -487,13 +537,71 @@ mod tests {
         );
         let federated = summary(Some(ORIGIN_A), "shared");
         let local_row = summary(None, "shared");
-        let remote = snapshot.row(&federated);
-        let local = snapshot.row(&local_row);
-        assert_eq!(remote.status, Some(waiting));
+        assert_eq!(snapshot.status(&federated), Some(waiting));
         assert_eq!(
-            local.status, None,
+            snapshot.status(&local_row),
+            None,
             "a local row never wears a federated status"
         );
+    }
+
+    #[test]
+    fn watched_payloads_preserve_list_fields_and_only_redact_the_title() {
+        use crate::model::{AccessRoute, LiveOwner, RouteHop};
+        use crate::runtime::tmux::Pane;
+
+        let mut remote = summary(Some(ORIGIN_A), "shared");
+        remote.title = Some("private \"title\"\n東京".into());
+        remote.origin_label = Some("worker".into());
+        remote.routes.push(AccessRoute {
+            hops: vec![RouteHop {
+                origin_id: ORIGIN_A.into(),
+                name: "worker".into(),
+                ssh: "worker".into(),
+                url: None,
+                token_env: Some("SYNTHETIC_ENV".into()),
+                home: None,
+            }],
+        });
+        remote.created = Some(remote.updated);
+        let mut local = summary(None, "shared");
+        local.live_owner = Some(LiveOwner {
+            pid: 7,
+            pane: Pane {
+                address: "test:1.0".into(),
+                session: "test".into(),
+                window: "1".into(),
+                pid: 7,
+                command: "example".into(),
+                path: "/project".into(),
+            },
+        });
+        let mut snapshot = Snapshot::default();
+        let block = StatusBlock {
+            status: Status::Waiting,
+            waiting_reason: Some(WaitingReason::Approval),
+            status_since: remote.updated,
+        };
+        snapshot.statuses.insert(remote.identity(), block);
+        snapshot.set_watched(&[&remote, &local]);
+
+        let mut expected = serde_json::json!([remote, local]);
+        expected[0]["status"] = serde_json::json!(block);
+        expected[1]["status"] = serde_json::Value::Null;
+        let payload = |content| {
+            serde_json::from_str::<serde_json::Value>(snapshot.watched_payload(content)).unwrap()
+        };
+        assert_eq!(payload(true), expected);
+        expected[0]["title"] = serde_json::Value::Null;
+        assert_eq!(payload(false), expected);
+        let metadata = snapshot.watched_metadata.clone();
+        remote.title = Some("changed".into());
+        snapshot.set_watched(&[&remote, &local]);
+        assert_eq!(snapshot.watched_metadata, metadata);
+        assert!(snapshot.watched.contains("changed"));
+        snapshot.set_watched(&[]);
+        assert_eq!(snapshot.watched_payload(true), "[]");
+        assert_eq!(snapshot.watched_payload(false), "[]");
     }
 
     /// The `--source` allow-list bounds publication: a row a federated
