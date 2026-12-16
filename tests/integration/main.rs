@@ -11,5 +11,7 @@ mod http_federation;
 #[cfg(all(feature = "serve", feature = "http"))]
 mod http_insert;
 #[cfg(all(feature = "serve", feature = "http"))]
+mod http_keys;
+#[cfg(all(feature = "serve", feature = "http"))]
 mod https_federation;
 mod openclaw_live;

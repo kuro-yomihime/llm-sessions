@@ -1,7 +1,7 @@
 //! The routes: GET only, plus the one WebSocket upgrade — and, only with
 //! `--allow-insert`, the message routes of [`super::insert`].
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 #[cfg(test)]
@@ -9,27 +9,29 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::watch;
 
-use super::auth;
+use super::audit::{self, AuditHandle, AuditLog};
+use super::auth::{self, AuthMode, Principal};
 use super::cors;
-use super::poll::{FactsCache, Key, Snapshot, lock, policy_filter, status_now};
+use super::poll::{FactsCache, Key, Snapshot, lock, metadata_only, policy_filter, status_now};
 use super::stream;
 use crate::catalog::loader::{self, Resolved, body_hits, guarded_scan};
 use crate::catalog::query::{self, Filters};
 use crate::federation::{Guard, Invalid, MAX_HOPS, valid_origin};
-use crate::model::{SessionSummary, SourceId, normalize_origin};
+use crate::model::{SessionSummary, SourceId, Usage, normalize_origin};
 use crate::source::{Source, remote};
+use crate::storage::keys::{Scope, WatchedKeys};
 
 /// Rows `/v1/sessions` returns without `limit`, as `list` prints.
 const DEFAULT_LIMIT: usize = 50;
@@ -39,8 +41,9 @@ const DEFAULT_LIMIT: usize = 50;
 const CACHED_TRANSCRIPTS: usize = 16;
 
 pub(super) struct App {
-    /// `None` only under `--no-auth` on loopback.
-    pub token: Option<String>,
+    pub auth: AuthMode,
+    pub keys: Arc<WatchedKeys>,
+    pub audit: Arc<AuditLog>,
     pub host: String,
     pub home: PathBuf,
     /// Local adapters, for opening what the snapshot lists.
@@ -69,28 +72,55 @@ pub(super) struct App {
 }
 
 pub(super) fn router(app: Arc<App>) -> Router {
-    let mut rest = Router::new()
+    let metadata = Router::new()
         .route("/v1/sessions", get(sessions))
         .route("/v1/hosts", get(hosts))
         .route("/v1/sessions/{id}", get(session))
+        .route_layer(middleware::from_fn(|req, next| {
+            auth::require_scope(Scope::SESSIONS_METADATA, req, next)
+        }));
+    let transcripts = Router::new()
         .route("/v1/sessions/{id}/transcript", get(transcript))
+        .route_layer(middleware::from_fn(|req, next| {
+            auth::require_scope(Scope::SESSIONS_READ, req, next)
+        }));
+    let stats_route =
+        Router::new()
+            .route("/v1/stats", get(stats))
+            .route_layer(middleware::from_fn(|req, next| {
+                auth::require_scope(Scope::STATS_READ, req, next)
+            }));
+    let mut privileged = Router::new()
         .route("/v1/federation/capabilities", get(federation_capabilities))
         .route("/v1/federation/list", get(federation_list));
     if app.deliveries.is_some() {
-        rest = rest.merge(super::insert::routes());
+        privileged = privileged.merge(super::insert::routes());
     }
-    let rest = rest.route_layer(middleware::from_fn_with_state(app.clone(), auth::bearer));
-    let stream =
-        Router::new()
-            .route("/v1/stream", get(stream))
-            .route_layer(middleware::from_fn_with_state(
-                app.clone(),
-                auth::bearer_or_query,
-            ));
-    let routes = Router::new()
-        .route("/v1/healthz", get(healthz))
+    let privileged = privileged.route_layer(middleware::from_fn(auth::require_server_privilege));
+    let rest = Router::new()
+        .route("/v1/whoami", get(whoami))
+        .merge(metadata)
+        .merge(transcripts)
+        .merge(stats_route)
+        .merge(privileged)
+        .route_layer(middleware::from_fn_with_state(app.clone(), auth::bearer));
+    let stream = Router::new()
+        .route("/v1/stream", get(stream))
+        .route_layer(middleware::from_fn(|req, next| {
+            auth::require_scope(Scope::SESSIONS_METADATA, req, next)
+        }))
+        .route_layer(middleware::from_fn_with_state(
+            app.clone(),
+            auth::bearer_or_query,
+        ));
+    let api = Router::new()
         .merge(rest)
-        .merge(stream);
+        .merge(stream)
+        .route_layer(middleware::from_fn_with_state(
+            app.clone(),
+            audit::log_request,
+        ));
+    let routes = Router::new().route("/v1/healthz", get(healthz)).merge(api);
     // The page is public, like healthz: it carries no data or secret.
     #[cfg(feature = "dashboard")]
     let routes = if app.dashboard {
@@ -100,7 +130,7 @@ pub(super) fn router(app: Arc<App>) -> Router {
     };
     routes
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such route") })
-        .route_layer(middleware::from_fn_with_state(
+        .layer(middleware::from_fn_with_state(
             app.clone(),
             auth::valid_host,
         ))
@@ -129,6 +159,10 @@ impl ApiError {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized")
     }
 
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, message)
+    }
+
     pub(super) fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
@@ -155,6 +189,214 @@ async fn healthz(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
         "host": app.host,
         "insert": app.deliveries.is_some(),
     }))
+}
+
+/// Caller identity and granted scopes so clients know what they may call.
+async fn whoami(Extension(principal): Extension<Principal>) -> Json<serde_json::Value> {
+    let scopes = principal.reported_scopes();
+    match &principal {
+        Principal::Key(key) => Json(json!({
+            "auth": "key",
+            "id": key.id,
+            "name": key.name,
+            "scopes": scopes,
+            "expiresAt": key.expires_at.and_then(|at| at.format(&Rfc3339).ok()),
+        })),
+        Principal::ServerToken => Json(json!({
+            "auth": "token",
+            "id": serde_json::Value::Null,
+            "name": "server-token",
+            "scopes": scopes,
+            "expiresAt": serde_json::Value::Null,
+        })),
+        Principal::NoAuth => Json(json!({
+            "auth": "none",
+            "id": serde_json::Value::Null,
+            "name": serde_json::Value::Null,
+            "scopes": scopes,
+            "expiresAt": serde_json::Value::Null,
+        })),
+    }
+}
+
+#[derive(Deserialize)]
+struct StatsQuery {
+    since: Option<String>,
+    tz: Option<String>,
+}
+
+#[derive(Default)]
+struct Bucket {
+    sessions: usize,
+    live: usize,
+    priced: usize,
+    usage: Usage,
+}
+
+impl Bucket {
+    fn add(&mut self, live: bool, usage: Option<Usage>) {
+        self.sessions += 1;
+        if live {
+            self.live += 1;
+        }
+        if let Some(usage) = usage {
+            self.priced += 1;
+            self.usage.input = self.usage.input.saturating_add(usage.input);
+            self.usage.output = self.usage.output.saturating_add(usage.output);
+            self.usage.cost += usage.cost;
+        }
+    }
+}
+
+/// Aggregate activity and spend over the published snapshot (`stats:read`).
+///
+/// `byWorkspace` exposes filesystem paths, so it is included only when the
+/// caller also holds `sessions:metadata`; stats-only keys still receive
+/// `totals.workspaces`.
+async fn stats(
+    State(app): State<Arc<App>>,
+    Extension(principal): Extension<Principal>,
+    Query(params): Query<StatsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let offset = match params.tz.as_deref() {
+        None => time::UtcOffset::UTC,
+        Some(text) => parse_offset(text).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("invalid tz {text:?}: use a UTC offset like +02:00 (send + as %2B)"),
+            )
+        })?,
+    };
+    let now_local = OffsetDateTime::now_utc().to_offset(offset);
+    let since = match params.since.as_deref() {
+        None => None,
+        Some(text) => Some(crate::clock::parse_since(text, now_local).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("invalid since {text:?}: use today, yesterday, 24h, 7d, 2w, or RFC 3339"),
+            )
+        })?),
+    };
+
+    let snapshot = app.snapshot.borrow().clone();
+    let mut totals = Bucket::default();
+    let mut archived = 0usize;
+    let mut subagents = 0usize;
+    let mut by_agent: HashMap<&'static str, Bucket> = HashMap::new();
+    let mut by_workspace: HashMap<String, Bucket> = HashMap::new();
+    let mut by_day: BTreeMap<String, Bucket> = BTreeMap::new();
+
+    for session in snapshot
+        .sessions
+        .iter()
+        .filter(|s| since.is_none_or(|cutoff| s.updated >= cutoff))
+    {
+        if session.subagent {
+            subagents += 1;
+            continue;
+        }
+        if session.archived {
+            archived += 1;
+            continue;
+        }
+        let live = session.liveness.is_running();
+        totals.add(live, session.usage);
+        by_agent
+            .entry(session.source.name())
+            .or_default()
+            .add(live, session.usage);
+        let ws = session.workspace.as_ref().map_or_else(
+            || "—".to_owned(),
+            |path| path.to_string_lossy().into_owned(),
+        );
+        by_workspace.entry(ws).or_default().add(live, session.usage);
+        let day = session.updated.to_offset(offset).date().to_string();
+        by_day.entry(day).or_default().add(live, session.usage);
+    }
+
+    let mut agents: Vec<_> = by_agent.into_iter().collect();
+    agents.sort_by(|a, b| b.1.sessions.cmp(&a.1.sessions).then_with(|| a.0.cmp(b.0)));
+
+    let workspace_count = by_workspace.len();
+    let mut workspaces: Vec<_> = by_workspace.into_iter().collect();
+    workspaces.sort_by(|a, b| b.1.sessions.cmp(&a.1.sessions).then_with(|| a.0.cmp(&b.0)));
+
+    let days: Vec<_> = by_day
+        .into_iter()
+        .rev()
+        .map(|(day, bucket)| {
+            json!({
+                "day": day,
+                "sessions": bucket.sessions,
+                "priced": bucket.priced,
+                "usage": bucket.usage,
+            })
+        })
+        .collect();
+
+    let mut body = serde_json::Map::from_iter([
+        ("serverTime".into(), json!(now())),
+        ("tz".into(), json!(format_offset(offset))),
+        (
+            "since".into(),
+            json!(since.and_then(|at| at.format(&Rfc3339).ok())),
+        ),
+        (
+            "totals".into(),
+            json!({
+                "sessions": totals.sessions,
+                "live": totals.live,
+                "archived": archived,
+                "subagents": subagents,
+                "workspaces": workspace_count,
+                "priced": totals.priced,
+                "usage": totals.usage,
+            }),
+        ),
+        (
+            "byAgent".into(),
+            json!(
+                agents
+                    .into_iter()
+                    .map(|(agent, bucket)| json!({
+                        "agent": agent,
+                        "sessions": bucket.sessions,
+                        "live": bucket.live,
+                        "priced": bucket.priced,
+                        "usage": bucket.usage,
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        ),
+        ("byDay".into(), json!(days)),
+    ]);
+    if principal.has_scope(Scope::SESSIONS_METADATA) {
+        body.insert(
+            "byWorkspace".into(),
+            json!(
+                workspaces
+                    .into_iter()
+                    .map(|(workspace, bucket)| json!({
+                        "workspace": workspace,
+                        "sessions": bucket.sessions,
+                        "live": bucket.live,
+                        "priced": bucket.priced,
+                        "usage": bucket.usage,
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    Ok(Json(serde_json::Value::Object(body)))
+}
+
+fn format_offset(offset: time::UtcOffset) -> String {
+    format!(
+        "{}{:02}:{:02}",
+        if offset.is_negative() { '-' } else { '+' },
+        offset.whole_hours().unsigned_abs(),
+        offset.minutes_past_hour().unsigned_abs()
+    )
 }
 
 /// The peer labels this server's rows can carry, sorted. In gateway mode
@@ -221,6 +463,8 @@ fn parse_offset(text: &str) -> Option<time::UtcOffset> {
 /// `warnings` for any filter that cannot have meant what it says.
 async fn sessions(
     State(app): State<Arc<App>>,
+    Extension(principal): Extension<Principal>,
+    audit: Option<Extension<AuditHandle>>,
     Query(params): Query<ListQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let limit = match params.limit.as_deref() {
@@ -248,6 +492,17 @@ async fn sessions(
     let text = params.q.unwrap_or_default();
     let query = query::Query::parse_at(&text, OffsetDateTime::now_utc().to_offset(offset));
     let hits = if query.needs_index() {
+        // `body:` searches inside transcript content, so a metadata-only key
+        // must not use it as a content oracle.
+        if !principal.has_scope(Scope::SESSIONS_READ) {
+            if let Some(Extension(audit)) = audit {
+                audit.set_reason(format!("missing_scope:{}", Scope::SESSIONS_READ));
+            }
+            return Err(ApiError::forbidden(format!(
+                "insufficient scope: body: queries require {}",
+                Scope::SESSIONS_READ
+            )));
+        }
         let home = app.home.clone();
         let searched =
             tokio::task::spawn_blocking(move || body_hits(&home, &query::Query::parse(&text)))
@@ -299,24 +554,30 @@ async fn sessions(
             ));
         }
     }
+    let include_content = principal.has_scope(Scope::SESSIONS_READ);
     let rows: Vec<_> = snapshot
         .sessions
         .iter()
         // A subagent is a child of a session, never a row of its own; its
         // id still resolves on the detail routes, as with `show`.
         .filter(|s| !s.subagent)
-        .filter(|s| query::eligible(s, &filters))
+        .filter_map(|s| {
+            // Without `sessions:read`, strip conversation-derived titles BEFORE
+            // query matching so bare words cannot oracle-probe titles either.
+            let candidate = if include_content {
+                std::borrow::Cow::Borrowed(s)
+            } else {
+                std::borrow::Cow::Owned(metadata_only(s))
+            };
+            query::eligible(&candidate, &filters).then_some(candidate)
+        })
         .take(limit)
-        .map(|s| snapshot.row(s))
-        .collect();
+        .map(|s| serde_json::to_value(snapshot.row(&s)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(json!({
         "serverTime": now(),
-        "tz": format!(
-            "{}{:02}:{:02}",
-            if offset.is_negative() { '-' } else { '+' },
-            offset.whole_hours().unsigned_abs(),
-            offset.minutes_past_hour().unsigned_abs()
-        ),
+        "tz": format_offset(offset),
         "warnings": warnings,
         "sessions": rows,
     })))
@@ -396,12 +657,17 @@ pub(super) async fn resolve(
     id: &str,
     origin: Option<&str>,
     source: Option<SourceId>,
+    allow_discovery: bool,
 ) -> Result<SessionSummary, ApiError> {
     let snapshot = app.snapshot.borrow().clone();
     match find(&snapshot.sessions, id, origin, source) {
         Ok(session) => Ok(session),
         Err(miss) => {
-            if miss.status != StatusCode::NOT_FOUND || origin.is_none() || source.is_none() {
+            if !allow_discovery
+                || miss.status != StatusCode::NOT_FOUND
+                || origin.is_none()
+                || source.is_none()
+            {
                 return Err(miss);
             }
             let worker = app.clone();
@@ -425,13 +691,26 @@ pub(super) async fn resolve(
 /// One row, with a status even outside the watched set.
 async fn session(
     State(app): State<Arc<App>>,
+    Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Query(params): Query<SessionQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (origin, source) = qualifiers(&params)?;
     let snapshot = app.snapshot.borrow().clone();
-    let session = resolve(&app, &id, origin.as_deref(), source).await?;
-    let mut row = snapshot.row(&session);
+    let session = resolve(
+        &app,
+        &id,
+        origin.as_deref(),
+        source,
+        principal.is_server_privileged(),
+    )
+    .await?;
+    let display = if principal.has_scope(Scope::SESSIONS_READ) {
+        std::borrow::Cow::Borrowed(&session)
+    } else {
+        std::borrow::Cow::Owned(metadata_only(&session))
+    };
+    let mut row = snapshot.row(&display);
     if row.status.is_none() {
         let worker = app.clone();
         let summary = session.clone();
@@ -454,14 +733,32 @@ async fn session(
     ))
 }
 
-/// The normalized transcript, byte for byte what `show <id> --json` prints.
+/// Normalized transcript plus `redacted`, reserved for a future redaction pass.
+/// Additive on purpose: federation peers deserializing [`crate::Transcript`]
+/// ignore unknown fields.
+#[derive(Serialize)]
+struct TranscriptResponse<'a> {
+    #[serde(flatten)]
+    transcript: &'a crate::model::Transcript,
+    redacted: bool,
+}
+
+/// The normalized transcript, plus the `redacted` stub field.
 async fn transcript(
     State(app): State<Arc<App>>,
+    Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Query(params): Query<SessionQuery>,
 ) -> Result<Response, ApiError> {
     let (origin, source) = qualifiers(&params)?;
-    let session = resolve(&app, &id, origin.as_deref(), source).await?;
+    let session = resolve(
+        &app,
+        &id,
+        origin.as_deref(),
+        source,
+        principal.is_server_privileged(),
+    )
+    .await?;
     let config_revision = (!session.is_local())
         .then(|| remote::Config::revision(&app.home))
         .flatten();
@@ -477,7 +774,11 @@ async fn transcript(
                     eprintln!("llm-sessions: opening {} failed: {e}", summary.id);
                     "transcript unreadable".to_owned()
                 })?;
-            let mut json = serde_json::to_string_pretty(&transcript).map_err(|e| e.to_string())?;
+            let payload = TranscriptResponse {
+                transcript: &transcript,
+                redacted: false,
+            };
+            let mut json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
             json.push('\n');
             Ok::<_, String>(Bytes::from(json))
         })
@@ -598,10 +899,18 @@ fn configured_hosts(app: &Arc<App>) -> (Vec<remote::Host>, Option<String>) {
     )
 }
 
-async fn stream(State(app): State<Arc<App>>, ws: WebSocketUpgrade) -> Response {
+async fn stream(
+    State(app): State<Arc<App>>,
+    Extension(principal): Extension<Principal>,
+    ws: WebSocketUpgrade,
+) -> Response {
     let snapshot = app.snapshot.clone();
     let stopped = app.stopped.clone();
-    ws.on_upgrade(move |socket| stream::push(socket, snapshot, stopped))
+    let include_content = principal.has_scope(Scope::SESSIONS_READ);
+    let key_guard = principal
+        .key_identity()
+        .map(|(id, digest)| (app.keys.clone(), id.to_owned(), digest));
+    ws.on_upgrade(move |socket| stream::push(socket, snapshot, stopped, include_content, key_guard))
 }
 
 /// Serialized transcripts remain valid only within one peer configuration.
@@ -748,6 +1057,7 @@ mod tests {
                 block,
             )]),
             watched: watched.to_owned(),
+            watched_metadata: watched.to_owned(),
             peers: Vec::new(),
         }
     }
@@ -769,11 +1079,33 @@ mod tests {
     }
 
     fn harness_with(token: Option<String>, cors_origins: &[&str]) -> Harness {
+        let auth = match token {
+            Some(token) => AuthMode::Enforced { token: Some(token) },
+            None => AuthMode::None,
+        };
+        harness_custom(
+            auth,
+            Arc::new(WatchedKeys::static_store(
+                crate::storage::keys::KeyStore::default(),
+            )),
+            Arc::new(AuditLog::disabled()),
+            cors_origins,
+        )
+    }
+
+    fn harness_custom(
+        auth: AuthMode,
+        keys: Arc<WatchedKeys>,
+        audit: Arc<AuditLog>,
+        cors_origins: &[&str],
+    ) -> Harness {
         let (tx, rx) = watch::channel(Arc::new(snapshot("[1]")));
         let (stop, stopped) = watch::channel(false);
         let opened = Arc::new(Mutex::new(Vec::new()));
         let app = Arc::new(App {
-            token,
+            auth,
+            keys,
+            audit,
             host: "golden".into(),
             home: FsPath::new("/nonexistent-home").into(),
             adapters: vec![Box::new(Fake {
@@ -1042,7 +1374,13 @@ mod tests {
         let (tx, rx) = watch::channel(Arc::new(snapshot("[1]")));
         let (stop, stopped) = watch::channel(false);
         let app = Arc::new(App {
-            token: Some(TOKEN.into()),
+            auth: AuthMode::Enforced {
+                token: Some(TOKEN.into()),
+            },
+            keys: Arc::new(WatchedKeys::static_store(
+                crate::storage::keys::KeyStore::default(),
+            )),
+            audit: Arc::new(AuditLog::disabled()),
             host: "golden".into(),
             home: home.clone(),
             adapters: Vec::new(),
@@ -1383,5 +1721,355 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn scoped_keys_gate_body_queries_workspace_paths_federation_and_bounded_audit() {
+        use crate::storage::keys::{KeyStore, Scope};
+
+        let dir = tempfile::tempdir().unwrap();
+        let keys_path = dir.path().join("api-keys.json");
+        let audit_path = dir.path().join("api-audit.jsonl");
+        let now = OffsetDateTime::now_utc();
+        let mut store = KeyStore::default();
+        let meta = store
+            .mint(
+                "meta-only",
+                &[Scope::parse_known(Scope::SESSIONS_METADATA).unwrap()],
+                None,
+                now,
+            )
+            .unwrap();
+        let stats_key = store
+            .mint(
+                "stats-only",
+                &[Scope::parse_known(Scope::STATS_READ).unwrap()],
+                None,
+                now,
+            )
+            .unwrap();
+        let full = store
+            .mint(
+                "grok-digest",
+                &[
+                    Scope::parse_known(Scope::SESSIONS_METADATA).unwrap(),
+                    Scope::parse_known(Scope::SESSIONS_READ).unwrap(),
+                    Scope::parse_known(Scope::STATS_READ).unwrap(),
+                ],
+                None,
+                now,
+            )
+            .unwrap();
+        store.save_at(&keys_path).unwrap();
+
+        let Harness { app, tx, .. } = harness_custom(
+            AuthMode::Enforced { token: None },
+            Arc::new(WatchedKeys::load_and_watch(keys_path.clone()).unwrap()),
+            Arc::new(AuditLog::to_file(audit_path.clone())),
+            &[],
+        );
+
+        let get_with = |uri: String, key: Option<String>| {
+            let app = app.clone();
+            async move {
+                let auth = key.map(|k| format!("Bearer {k}"));
+                let response = call(&app, Method::GET, &uri, auth.as_deref()).await;
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default(),
+                )
+            }
+        };
+
+        // Metadata-only keys must not see or bare-word-search conversation-
+        // derived titles on list, detail, or stream; `sessions:read` restores them.
+        let (status, meta_list) =
+            get_with("/v1/sessions".into(), Some(meta.plaintext.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            meta_list["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["title"].is_null()),
+            "metadata-only list must strip titles: {meta_list}"
+        );
+        let (status, meta_search) = get_with(
+            "/v1/sessions?q=id:dead-2".into(),
+            Some(meta.plaintext.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            meta_search["sessions"].as_array().unwrap().len(),
+            1,
+            "id: filter still matches metadata-only search"
+        );
+        let (status, title_probe) =
+            get_with("/v1/sessions?q=title".into(), Some(meta.plaintext.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            title_probe["sessions"].as_array().unwrap().is_empty(),
+            "bare-word search must not match stripped titles for metadata-only keys"
+        );
+        let (status, meta_detail) =
+            get_with("/v1/sessions/dead-2".into(), Some(meta.plaintext.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(meta_detail["title"].is_null());
+
+        let (status, full_search) =
+            get_with("/v1/sessions?q=title".into(), Some(full.plaintext.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(full_search["sessions"].as_array().unwrap().len(), 2);
+        let (status, full_detail) =
+            get_with("/v1/sessions/dead-2".into(), Some(full.plaintext.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(full_detail["title"], "title dead-2");
+
+        // Stream frames built through production `Snapshot::set_watched` strip
+        // titles for metadata-only keys while preserving them for `sessions:read`.
+        let mut titled_snap = snapshot("");
+        let watched_row = titled_snap.sessions[0].clone();
+        titled_snap.set_watched(&[&watched_row]);
+        let initial_meta = titled_snap.watched_metadata.clone();
+        tx.send(Arc::new(titled_snap)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+        let (mut meta_ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{address}/v1/stream?token={}",
+            meta.plaintext
+        ))
+        .await
+        .unwrap();
+        let meta_frame: serde_json::Value =
+            serde_json::from_str(meta_ws.next().await.unwrap().unwrap().to_text().unwrap())
+                .unwrap();
+        assert_eq!(meta_frame["sessions"][0]["id"], "live-1");
+        assert!(meta_frame["sessions"][0]["title"].is_null());
+        let (mut full_ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{address}/v1/stream?token={}",
+            full.plaintext
+        ))
+        .await
+        .unwrap();
+        let full_frame: serde_json::Value =
+            serde_json::from_str(full_ws.next().await.unwrap().unwrap().to_text().unwrap())
+                .unwrap();
+        assert_eq!(full_frame["sessions"][0]["title"], "title live-1");
+
+        // Downgrading the full key (dropping `sessions:read`) closes its open
+        // content stream before sending a newly published title. Keep the
+        // metadata payload byte-identical so `meta_ws` queues no extra frame.
+        let mut downgraded = store.clone();
+        downgraded
+            .keys
+            .iter_mut()
+            .find(|k| k.id == full.record.id)
+            .unwrap()
+            .scopes = vec![Scope::parse_known(Scope::SESSIONS_METADATA).unwrap()];
+        downgraded.save_at(&keys_path).unwrap();
+        let mut next_snap = snapshot(r#"[{"id":"live-1","title":"later secret title"}]"#);
+        next_snap.watched_metadata = initial_meta;
+        publish(&tx, next_snap);
+        let closed = tokio::time::timeout(Duration::from_secs(3), full_ws.next())
+            .await
+            .expect("downgraded stream closes promptly");
+        assert!(
+            matches!(
+                closed,
+                None | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+            ),
+            "downgraded content stream must not receive later titles: {closed:?}"
+        );
+
+        // Replacing a key's digest under the same id also closes an open stream.
+        let mut rotated = downgraded.clone();
+        rotated
+            .keys
+            .iter_mut()
+            .find(|k| k.id == meta.record.id)
+            .unwrap()
+            .hash = crate::storage::keys::hash_key("llms_replacement_secret");
+        rotated.save_at(&keys_path).unwrap();
+        let mut third_snap = snapshot(r#"[{"id":"live-1","title":"third"}]"#);
+        third_snap.watched_metadata = r#"[{"id":"live-1","title":null,"n":3}]"#.to_owned();
+        publish(&tx, third_snap);
+        let closed_meta = tokio::time::timeout(Duration::from_secs(3), meta_ws.next())
+            .await
+            .expect("rotated stream closes promptly");
+        assert!(
+            matches!(
+                closed_meta,
+                None | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+            ),
+            "replaced-digest stream must close instead of delivering frames: {closed_meta:?}"
+        );
+
+        // Restore original keys for the remaining HTTP assertions below.
+        store.save_at(&keys_path).unwrap();
+
+        // `body:` queries require `sessions:read` even on `/v1/sessions`, and
+        // federation endpoints stay restricted to the root server token.
+        for denied in [
+            "/v1/sessions?q=body:secret",
+            "/v1/federation/capabilities",
+            "/v1/federation/list",
+        ] {
+            assert_eq!(
+                get_with(denied.into(), Some(meta.plaintext.clone()))
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN,
+                "{denied}"
+            );
+        }
+
+        // Qualified miss with a scoped key returns 404 from snapshot instead of
+        // invoking federation `discover()` (which would fail 503 without origin-id).
+        assert_eq!(
+            get_with(
+                "/v1/sessions/missing?origin=00000000-0000-4000-8000-000000000001&source=codex"
+                    .into(),
+                Some(meta.plaintext.clone()),
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+
+        // `stats:read` alone omits `byWorkspace` paths; combined with
+        // `sessions:metadata` includes `byWorkspace`.
+        let (status, stats_only_body) =
+            get_with("/v1/stats".into(), Some(stats_key.plaintext.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stats_only_body["totals"]["sessions"], 2);
+        assert_eq!(stats_only_body["totals"]["workspaces"], 1);
+        assert!(
+            stats_only_body.get("byWorkspace").is_none(),
+            "stats-only key must not receive filesystem paths"
+        );
+        let (status, full_stats) = get_with("/v1/stats".into(), Some(full.plaintext.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(full_stats.get("byWorkspace").is_some());
+
+        // Unauthenticated fallback 404s and `/v1/healthz` do not write to the audit log.
+        assert_eq!(
+            get_with("/no-such-fallback".into(), None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(get_with("/v1/healthz".into(), None).await.0, StatusCode::OK);
+
+        // Overlong matched API route is truncated in the audit log, and query
+        // strings never appear.
+        let long_id = "x".repeat(600);
+        assert_eq!(
+            get_with(
+                format!("/v1/sessions/{long_id}"),
+                Some(meta.plaintext.clone()),
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+
+        app.audit.flush().await;
+        let raw_log = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(!raw_log.contains(&meta.plaintext));
+        assert!(!raw_log.contains("body:secret"));
+        let entries: Vec<serde_json::Value> = raw_log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            !entries.iter().any(|entry| matches!(
+                entry["route"].as_str(),
+                Some("/no-such-fallback" | "/v1/healthz")
+            )),
+            "fallback and healthz must stay out of the audit log"
+        );
+        assert!(entries.iter().any(|entry| {
+            entry["key_id"] == meta.record.id
+                && entry["route"] == "/v1/sessions"
+                && entry["status"] == 403
+                && entry["reason"] == "missing_scope:sessions:read"
+        }));
+        assert!(entries.iter().any(|entry| {
+            let route = entry["route"].as_str().unwrap_or_default();
+            route.starts_with("/v1/sessions/xxxx") && route.ends_with('…') && route.len() <= 260
+        }));
+    }
+
+    #[tokio::test]
+    async fn scoped_keys_are_forbidden_on_insert_routes_even_when_enabled() {
+        use crate::storage::keys::{KeyStore, Scope};
+
+        let now = OffsetDateTime::now_utc();
+        let mut store = KeyStore::default();
+        let full = store
+            .mint(
+                "grok",
+                &[
+                    Scope::parse_known(Scope::SESSIONS_METADATA).unwrap(),
+                    Scope::parse_known(Scope::SESSIONS_READ).unwrap(),
+                    Scope::parse_known(Scope::STATS_READ).unwrap(),
+                ],
+                None,
+                now,
+            )
+            .unwrap();
+        let (tx, rx) = watch::channel(Arc::new(snapshot("[1]")));
+        let (stop, stopped) = watch::channel(false);
+        let app = Arc::new(App {
+            auth: AuthMode::Enforced {
+                token: Some(TOKEN.into()),
+            },
+            keys: Arc::new(WatchedKeys::static_store(store)),
+            audit: Arc::new(AuditLog::disabled()),
+            host: "golden".into(),
+            home: FsPath::new("/nonexistent-home").into(),
+            adapters: Vec::new(),
+            snapshot: rx,
+            facts: Arc::default(),
+            transcripts: TranscriptCache::default(),
+            stopped,
+            federate: false,
+            base: Arc::new(query::Query::parse("")),
+            sources: Vec::new(),
+            cors_origins: Vec::new(),
+            deliveries: Some(Arc::new(super::super::insert::Deliveries::default())),
+            #[cfg(feature = "dashboard")]
+            dashboard: false,
+        });
+        let auth = format!("Bearer {}", full.plaintext);
+        assert_eq!(
+            call(
+                &app,
+                Method::POST,
+                "/v1/sessions/live-1/messages",
+                Some(&auth)
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, Method::GET, "/v1/deliveries", Some(&auth))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        // The root server token still reaches deliveries.
+        assert_eq!(
+            call(&app, Method::GET, "/v1/deliveries", Some("Bearer s3cret"))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        drop((tx, stop));
     }
 }

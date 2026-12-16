@@ -4,6 +4,8 @@ mod args;
 mod federation;
 mod hosts;
 mod index;
+#[cfg(feature = "serve")]
+mod keys;
 mod list;
 mod report;
 mod session;
@@ -23,6 +25,8 @@ use llm_sessions::storage::silenced::Silenced;
 use llm_sessions::{Result, Scan, home};
 use time::OffsetDateTime;
 
+#[cfg(feature = "serve")]
+use self::args::KeysCommand;
 use self::args::{Cli, Command, HostsCommand, WarningsCommand};
 
 pub fn run() -> Result<()> {
@@ -102,6 +106,12 @@ pub fn run() -> Result<()> {
             what: "sending messages",
         }),
         #[cfg(feature = "serve")]
+        Some(Command::Serve(args)) if cli.read_only && args.audit_log.is_some() => {
+            Err(Error::ReadOnly {
+                what: "writing the audit log",
+            })
+        }
+        #[cfg(feature = "serve")]
         Some(Command::Serve(args)) => llm_sessions::serve::run(
             &home,
             llm_sessions::serve::Config {
@@ -116,10 +126,24 @@ pub fn run() -> Result<()> {
                 federate: args.federate,
                 cors_origins: args.cors_origins,
                 insert: args.allow_insert,
+                audit_log: (!cli.read_only).then(|| {
+                    args.audit_log
+                        .unwrap_or_else(|| llm_sessions::serve::default_audit_log(&home))
+                }),
                 #[cfg(feature = "dashboard")]
                 dashboard: args.dashboard,
             },
         ),
+        #[cfg(feature = "serve")]
+        Some(Command::Keys(args)) => match args.command {
+            None => keys::list(&home, args.json),
+            Some(_) if cli.read_only => Err(Error::ReadOnly {
+                what: "editing api-keys.json",
+            }),
+            Some(KeysCommand::Create(args)) => keys::create(&home, &args),
+            Some(KeysCommand::Revoke { id }) => keys::revoke(&home, &id),
+            Some(KeysCommand::Remove { id }) => keys::remove(&home, &id),
+        },
         Some(Command::Warnings(args)) => match args.command {
             None => warnings::list(&home, args.json),
             Some(_) if cli.read_only => Err(Error::ReadOnly {

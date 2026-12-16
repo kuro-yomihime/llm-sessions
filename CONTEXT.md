@@ -61,12 +61,18 @@ line here when a module is named after a concept not yet listed.
   (running, idle, waiting for approval or input, failed, done): liveness and
   CPU activity joined with the transcript tail, debounced by `settle`. Needs
   a tier-2 read, so it is derived for watched sessions, never for a listing.
-- **Serve** (`serve`, feature `serve`) — the token-authenticated HTTP/WebSocket
-  API: a poller publishes local-only snapshots by default, or a merged remote
-  catalog in explicit gateway mode. Guarded federation requests discover
-  under their own branch context. GET routes and one WebSocket, nothing
+- **Serve** (`serve`, feature `serve`) — the token- or scoped-key-authenticated
+  HTTP/WebSocket API: a poller publishes local-only snapshots by default, or a
+  merged remote catalog in explicit gateway mode. Guarded federation requests
+  discover under their own branch context. GET routes and one WebSocket, nothing
   else, so read-only holds by construction rather than by a flag — until
-  `--allow-insert` mounts the one write, insert mode (`serve::insert`).
+  `--allow-insert` mounts the one write, insert mode (`serve::insert`), which
+  remains restricted to the server token.
+- **API keys & Audit** (`storage::keys`, `serve::audit`, feature `serve`) —
+  SHA-256-hashed scoped keys in `api-keys.json` (`0600`), hot-reloaded on change
+  so revocations take effect immediately without restarting `serve`, with
+  per-request scope checks (`sessions:metadata`, `sessions:read`, `stats:read`)
+  and an append-only JSONL audit log (`api-audit.jsonl`).
 - **Delivery** (`runtime::insert`, `serve::insert`) — one message on its way
   through an agent CLI, polled until the CLI exits. Over HTTP it is a
   record (`pending`, `delivered`, `failed`) that turns final only after the
