@@ -1,4 +1,4 @@
-# llm-sessions
+# [llm-sessions](https://wykwit.pl/projects/llm-sessions)
 
 > Workspace-first explorer for local LLM coding-agent sessions.
 

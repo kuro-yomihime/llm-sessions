@@ -4,6 +4,7 @@ version = "0.5.0"
 description = "TUI explorer for LLM coding-agent sessions."
 license = "MIT"
 authors = ["Wiktor W. <wykwit@disroot.org>"]
+homepage = "https://wykwit.pl/projects/llm-sessions"
 repository = "https://gitlab.com/wykwit/llm-sessions/"
 readme = "README.md"
 keywords = ["llm", "agent", "sessions", "tui"]
