@@ -16,11 +16,49 @@ pub fn fit(lines: Vec<RenderedLine>, width: usize) -> Vec<RenderedLine> {
     wrap_rendered(lay_out_tables(lines, width), width)
 }
 
+/// True when every byte is printable ASCII (`0x20..=0x7E`): one byte per
+/// grapheme, one terminal cell per byte, and `' '` as the sole whitespace.
+///
+/// Control bytes (`\t`, `\r`, `\x1b`, etc.) intentionally return `false` so
+/// they go through Ratatui's grapheme pipeline, which skips control graphemes.
+#[inline]
+pub(crate) fn is_printable_ascii(s: &str) -> bool {
+    s.bytes().all(|b| (0x20..=0x7E).contains(&b))
+}
+
+/// Terminal cell width of `s`, taking an O(N) byte check for printable ASCII
+/// instead of running Unicode grapheme/width tables.
+#[inline]
+pub(crate) fn cell_width(s: &str) -> usize {
+    if is_printable_ascii(s) {
+        s.len()
+    } else {
+        Span::raw(s).width()
+    }
+}
+
 /// Shorten a subject to `width`, keeping the end of a path.
 ///
 /// `…/cart/CartItem.vue` answers "which file" where a left-truncated
 /// `/home/user/Documents/TREE/feat_…` answers nothing.
 pub fn elide(subject: &str, width: usize) -> String {
+    if subject.is_ascii() {
+        if subject.len() <= width {
+            return subject.to_owned();
+        }
+        if !subject.as_bytes().contains(&b'/') {
+            return truncate(subject, width);
+        }
+        let start = subject.len().saturating_add(1).saturating_sub(width);
+        let tail = subject
+            .get(start..)
+            .and_then(|rest| rest.find('/').map(|offset| &rest[offset..]))
+            .unwrap_or_else(|| subject.get(start..).unwrap_or(""));
+        let mut out = String::with_capacity('…'.len_utf8() + tail.len());
+        out.push('…');
+        out.push_str(tail);
+        return out;
+    }
     let count = subject.chars().count();
     if count <= width {
         return subject.to_owned();
@@ -41,6 +79,58 @@ pub fn elide(subject: &str, width: usize) -> String {
     format!("…{tail}")
 }
 
+/// Compute the byte end of the next wrapped slice for printable ASCII text.
+///
+/// Mirrors [`next_wrap_end_unicode`] exactly: takes up to `available` bytes,
+/// breaking at the last space after at least one non-space byte when more text
+/// follows.
+#[inline]
+fn next_wrap_end_ascii(remaining: &str, available: usize) -> usize {
+    let bytes = remaining.as_bytes();
+    if bytes.len() <= available {
+        return bytes.len();
+    }
+    let slice = &bytes[..available];
+    match slice.iter().position(|&b| b != b' ') {
+        Some(first_non_space) => slice[first_non_space..]
+            .iter()
+            .rposition(|&b| b == b' ')
+            .map_or(available, |rel| first_non_space + rel + 1),
+        None => available,
+    }
+}
+
+/// Compute the byte end of the next wrapped slice using full Unicode grapheme
+/// and terminal cell-width measurement.
+fn next_wrap_end_unicode(remaining: &str, available: usize) -> usize {
+    let span = Span::raw(remaining);
+    let mut cells = 0;
+    let mut end = 0;
+    let mut word_end = 0;
+    let mut has_text = false;
+    for grapheme in span.styled_graphemes(Style::default()) {
+        let next = cells + Span::raw(grapheme.symbol).width();
+        if next > available && end > 0 {
+            break;
+        }
+        cells = next;
+        // Ratatui skips control graphemes; keep offsets in the original text.
+        end =
+            grapheme.symbol.as_ptr() as usize - remaining.as_ptr() as usize + grapheme.symbol.len();
+        if grapheme.symbol.chars().all(char::is_whitespace) {
+            if has_text {
+                word_end = end;
+            }
+        } else {
+            has_text = true;
+        }
+    }
+    if end < remaining.len() && word_end > 0 {
+        end = word_end;
+    }
+    end
+}
+
 /// Wrap before drawing so scrolling and link selection use displayed rows.
 ///
 /// `width` is the whole reader column; the gutter is subtracted per line, so
@@ -51,7 +141,13 @@ pub(crate) fn wrap_rendered(lines: Vec<RenderedLine>, width: usize) -> Vec<Rende
     let mut out = Vec::with_capacity(lines.len());
     for line in lines {
         let width = width.saturating_sub(line.rail.width()).max(1);
-        if line.clip || line.meta.is_some() || Span::raw(line.text.as_str()).width() <= width {
+        let ascii_printable = is_printable_ascii(&line.text);
+        let line_width = if ascii_printable {
+            line.text.len()
+        } else {
+            Span::raw(line.text.as_str()).width()
+        };
+        if line.clip || line.meta.is_some() || line_width <= width {
             out.push(line);
             continue;
         }
@@ -71,49 +167,32 @@ pub(crate) fn wrap_rendered(lines: Vec<RenderedLine>, width: usize) -> Vec<Rende
         while !remaining.is_empty() {
             let prefix = if first { "" } else { indent.as_str() };
             let available = width - prefix.len();
-            let span = Span::raw(remaining);
-            let mut cells = 0;
-            let mut end = 0;
-            let mut word_end = 0;
-            let mut has_text = false;
-            for grapheme in span.styled_graphemes(Style::default()) {
-                let next = cells + Span::raw(grapheme.symbol).width();
-                if next > available && end > 0 {
-                    break;
-                }
-                cells = next;
-                // Ratatui skips control graphemes; keep offsets in the original text.
-                end = grapheme.symbol.as_ptr() as usize - remaining.as_ptr() as usize
-                    + grapheme.symbol.len();
-                if grapheme.symbol.chars().all(char::is_whitespace) {
-                    if has_text {
-                        word_end = end;
-                    }
-                } else {
-                    has_text = true;
-                }
-            }
+            let end = if ascii_printable {
+                next_wrap_end_ascii(remaining, available)
+            } else {
+                next_wrap_end_unicode(remaining, available)
+            };
             if end == 0 {
                 // Only invisible control characters remain.
                 break;
             }
-            if end < remaining.len() && word_end > 0 {
-                end = word_end;
-            }
             // Accents index the unwrapped text; move them onto this row.
-            let consumed = remaining.as_ptr() as usize - line.text.as_ptr() as usize;
-            // Filtering guarantees both clamped bounds are at least `consumed`,
-            // so rebasing onto the row never underflows.
-            let accents = line
-                .accents
-                .iter()
-                .filter(|accent| accent.end > consumed && accent.start < consumed + end)
-                .map(|accent| Accent {
-                    start: accent.start.max(consumed) - consumed + prefix.len(),
-                    end: accent.end.min(consumed + end) - consumed + prefix.len(),
-                    ..*accent
-                })
-                .collect();
+            let accents = if line.accents.is_empty() {
+                Vec::new()
+            } else {
+                let consumed = remaining.as_ptr() as usize - line.text.as_ptr() as usize;
+                // Filtering guarantees both clamped bounds are at least `consumed`,
+                // so rebasing onto the row never underflows.
+                line.accents
+                    .iter()
+                    .filter(|accent| accent.end > consumed && accent.start < consumed + end)
+                    .map(|accent| Accent {
+                        start: accent.start.max(consumed) - consumed + prefix.len(),
+                        end: accent.end.min(consumed + end) - consumed + prefix.len(),
+                        ..*accent
+                    })
+                    .collect()
+            };
             let mut text = String::with_capacity(prefix.len() + end);
             text.push_str(prefix);
             text.push_str(&remaining[..end]);
@@ -128,7 +207,11 @@ pub(crate) fn wrap_rendered(lines: Vec<RenderedLine>, width: usize) -> Vec<Rende
                 clip: false,
                 first,
             });
-            remaining = remaining[end..].trim_start_matches(char::is_whitespace);
+            remaining = if ascii_printable {
+                remaining[end..].trim_start_matches(' ')
+            } else {
+                remaining[end..].trim_start_matches(char::is_whitespace)
+            };
             first = false;
         }
     }
@@ -136,6 +219,16 @@ pub(crate) fn wrap_rendered(lines: Vec<RenderedLine>, width: usize) -> Vec<Rende
 }
 
 pub fn truncate(s: &str, width: usize) -> String {
+    if s.is_ascii() {
+        if s.len() <= width {
+            return s.to_owned();
+        }
+        let take = width.saturating_sub(1);
+        let mut out = String::with_capacity(take + '…'.len_utf8());
+        out.push_str(&s[..take]);
+        out.push('…');
+        return out;
+    }
     if s.chars().count() <= width {
         return s.to_string();
     }
@@ -150,6 +243,23 @@ pub fn truncate(s: &str, width: usize) -> String {
 /// Unlike [`truncate`], which counts characters, this is for text that will
 /// occupy a known number of screen cells: a CJK character is two of them.
 pub fn truncate_cells(s: &str, width: usize) -> String {
+    if is_printable_ascii(s) {
+        if s.len() <= width {
+            return s.to_owned();
+        }
+        if width == 0 {
+            return String::new();
+        }
+        let take = width - 1;
+        let mut result = String::with_capacity(take + '…'.len_utf8());
+        result.push_str(&s[..take]);
+        result.push('…');
+        return result;
+    }
+    truncate_cells_unicode(s, width)
+}
+
+fn truncate_cells_unicode(s: &str, width: usize) -> String {
     let span = Span::raw(s);
     if span.width() <= width {
         return s.to_owned();
@@ -282,5 +392,89 @@ mod tests {
         assert_eq!(truncate_cells("界界界界", 5), "界界…");
         assert_eq!(truncate("界界界界", 5), "界界界界");
         assert_eq!(truncate_cells("", 3), "");
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_unicode_wrapping_and_truncation() {
+        let samples = [
+            "",
+            " ",
+            "     ",
+            "alpha",
+            "alpha beta gamma delta epsilon",
+            "    indented   words   with   gaps   and   superlongunbreakabletoken1234567890",
+            "        leading spaces wider than narrow column then text",
+            "a b c d e f g h i j k",
+            "fn foo(bar: usize, baz: &str) -> Result<(), Error> { Ok(()) }",
+        ];
+        for sample in samples {
+            assert!(is_printable_ascii(sample));
+            for width in 0..=32 {
+                assert_eq!(
+                    truncate_cells(sample, width),
+                    truncate_cells_unicode(sample, width),
+                    "truncate_cells mismatch for {sample:?} at width {width}"
+                );
+            }
+            for width in 1..=32 {
+                let mut rem = sample;
+                while !rem.is_empty() {
+                    let ascii_end = next_wrap_end_ascii(rem, width);
+                    let unicode_end = next_wrap_end_unicode(rem, width);
+                    assert_eq!(
+                        ascii_end, unicode_end,
+                        "wrap end mismatch for {rem:?} at width {width}"
+                    );
+                    rem = rem[ascii_end..].trim_start_matches(' ');
+                }
+            }
+        }
+
+        // Control characters (e.g. tabs) bypass the printable-ASCII fast path
+        // and preserve Ratatui's control-grapheme handling.
+        assert!(!is_printable_ascii("a\tb"));
+        assert_eq!(
+            truncate_cells("a\tbcdef", 4),
+            truncate_cells_unicode("a\tbcdef", 4)
+        );
+
+        // Accents and rails stay aligned across ASCII wrapped lines.
+        let mut accented = RenderedLine::new(
+            LineKind::Text,
+            Rail::Bar,
+            "check bold_word and code_snippet across wrap boundary",
+        );
+        accented.accents = vec![
+            Accent {
+                start: 6,
+                end: 15,
+                emphasis: crate::output::reader::Emphasis::Strong,
+            },
+            Accent {
+                start: 20,
+                end: 32,
+                emphasis: crate::output::reader::Emphasis::Code,
+            },
+        ];
+        let wrapped = wrap_rendered(vec![accented], 22);
+        assert!(wrapped.len() >= 3);
+        let strong_text: String = wrapped
+            .iter()
+            .flat_map(|line| {
+                line.runs()
+                    .filter(|(_, e)| *e == Some(crate::output::reader::Emphasis::Strong))
+                    .map(|(s, _)| s.to_owned())
+            })
+            .collect();
+        assert_eq!(strong_text, "bold_word");
+        let code_text: String = wrapped
+            .iter()
+            .flat_map(|line| {
+                line.runs()
+                    .filter(|(_, e)| *e == Some(crate::output::reader::Emphasis::Code))
+                    .map(|(s, _)| s.to_owned())
+            })
+            .collect();
+        assert_eq!(code_text, "code_snippet");
     }
 }

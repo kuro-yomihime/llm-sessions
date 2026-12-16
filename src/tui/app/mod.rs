@@ -2,6 +2,7 @@
 //! `tui::keymap`. Everything here is synchronous and pure
 //! enough to test without a terminal.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -19,7 +20,7 @@ use crate::source::Source;
 use crate::source::remote;
 use crate::storage::index::{Index, UsageCache};
 use crate::storage::overlay::Overlay;
-use crate::tui::view::{self, Group, Grouping, Pane, Row, owned_key};
+use crate::tui::view::{self, Group, Grouping, Pane, Row, SessionKeyLike, owned_key};
 
 mod effects;
 
@@ -192,8 +193,14 @@ pub struct App {
 
     groups: Vec<Group>,
     group_sel: usize,
+    group_scroll: usize,
+    group_viewport: usize,
     visible: Vec<Row>,
     session_sel: usize,
+    session_scroll: usize,
+    session_viewport: usize,
+    /// Total running sessions across the current scan, cached in `regroup`.
+    live_count: usize,
     marked: HashSet<SessionKey>,
     /// Whole groups selected with `V`; keyed like [`Group::key`].
     marked_groups: HashSet<Option<String>>,
@@ -345,8 +352,13 @@ impl App {
             hits: None,
             groups: Vec::new(),
             group_sel: 0,
+            group_scroll: 0,
+            group_viewport: 20,
             visible: Vec::new(),
             session_sel: 0,
+            session_scroll: 0,
+            session_viewport: 10,
+            live_count: 0,
             marked: HashSet::new(),
             marked_groups: HashSet::new(),
             collapsed: HashSet::new(),
@@ -406,8 +418,17 @@ impl App {
     pub fn group_selected(&self) -> usize {
         self.group_sel
     }
+    pub fn group_scroll(&self) -> usize {
+        self.group_scroll
+    }
     pub fn session_selected(&self) -> usize {
         self.session_sel
+    }
+    pub fn session_scroll(&self) -> usize {
+        self.session_scroll
+    }
+    pub fn live_count(&self) -> usize {
+        self.live_count
     }
     pub fn focus(&self) -> Pane {
         self.focus
@@ -436,6 +457,26 @@ impl App {
             self.set_transcript_width(layout.transcript_width);
         }
         self.set_viewport(layout.viewport);
+        let group_rows = layout.rects[0].height.saturating_sub(2) as usize;
+        if group_rows > 0 {
+            self.group_viewport = group_rows;
+            self.group_scroll = clamp_list_scroll(
+                self.group_scroll,
+                self.group_sel,
+                self.groups.len(),
+                group_rows,
+            );
+        }
+        let session_rows = (layout.rects[1].height.saturating_sub(2) as usize) / 2;
+        if session_rows > 0 {
+            self.session_viewport = session_rows;
+            self.session_scroll = clamp_list_scroll(
+                self.session_scroll,
+                self.session_sel,
+                self.visible.len(),
+                session_rows,
+            );
+        }
         if let Some((height, lines)) = layout.help {
             self.set_help_viewport(height, lines);
         }
@@ -524,14 +565,22 @@ impl App {
         &self.sessions[row.index]
     }
 
+    /// Borrowed display name and the rung of the chain that produced it.
+    ///
+    /// Probes the label table with a borrowed key so per-frame rendering
+    /// avoids cloning either [`SessionKey`] or [`Label`].
+    pub fn label_ref(&self, session: &SessionSummary) -> Cow<'_, Label> {
+        match self.labels.get(&session.key() as &dyn SessionKeyLike) {
+            Some(label) => Cow::Borrowed(label),
+            None => Cow::Owned(label::derive(session, None)),
+        }
+    }
+
     /// Display name and the rung of the chain that produced it. The renderer
     /// dims anything that is not [`crate::model::LabelSource::Title`] so a
     /// derived name never passes as one the agent chose.
     pub fn label(&self, session: &SessionSummary) -> Label {
-        self.labels
-            .get(&session.identity())
-            .cloned()
-            .unwrap_or_else(|| label::derive(session, None))
+        self.label_ref(session).into_owned()
     }
 
     pub fn show_files(&self) -> bool {
@@ -560,7 +609,7 @@ impl App {
     }
 
     pub fn is_marked(&self, session: &SessionSummary) -> bool {
-        self.marked.contains(&owned_key(session))
+        !self.marked.is_empty() && self.marked.contains(&session.key() as &dyn SessionKeyLike)
     }
 
     pub fn marked_count(&self) -> usize {
@@ -654,9 +703,15 @@ impl App {
             && let Some(position) = self
                 .visible
                 .iter()
-                .position(|row| owned_key(&self.sessions[row.index]) == key)
+                .position(|row| self.sessions[row.index].key() == key)
         {
             self.session_sel = position;
+            self.session_scroll = clamp_list_scroll(
+                self.session_scroll,
+                self.session_sel,
+                self.visible.len(),
+                self.session_viewport,
+            );
             self.load_transcript();
         }
     }
@@ -1130,10 +1185,22 @@ impl App {
         match self.focus {
             Pane::Groups => {
                 self.group_sel = shift(self.group_sel, delta, self.groups.len());
+                self.group_scroll = clamp_list_scroll(
+                    self.group_scroll,
+                    self.group_sel,
+                    self.groups.len(),
+                    self.group_viewport,
+                );
                 self.refilter();
             }
             Pane::Sessions => {
                 self.session_sel = shift(self.session_sel, delta, self.visible.len());
+                self.session_scroll = clamp_list_scroll(
+                    self.session_scroll,
+                    self.session_sel,
+                    self.visible.len(),
+                    self.session_viewport,
+                );
                 self.load_transcript();
             }
             Pane::Transcript => {
@@ -1149,10 +1216,22 @@ impl App {
         match self.focus {
             Pane::Groups => {
                 self.group_sel = if top { 0 } else { last(self.groups.len()) };
+                self.group_scroll = clamp_list_scroll(
+                    self.group_scroll,
+                    self.group_sel,
+                    self.groups.len(),
+                    self.group_viewport,
+                );
                 self.refilter();
             }
             Pane::Sessions => {
                 self.session_sel = if top { 0 } else { last(self.visible.len()) };
+                self.session_scroll = clamp_list_scroll(
+                    self.session_scroll,
+                    self.session_sel,
+                    self.visible.len(),
+                    self.session_viewport,
+                );
                 self.load_transcript();
             }
             Pane::Transcript => {
@@ -1192,6 +1271,11 @@ impl App {
 
     /// Rebuild the left pane, then the session list under it.
     pub fn regroup(&mut self) {
+        self.live_count = self
+            .sessions
+            .iter()
+            .filter(|s| s.liveness.is_running())
+            .count();
         self.labels = label::assign(&self.sessions, &self.prompts);
         self.groups = view::groups(
             &self.sessions,
@@ -1203,6 +1287,12 @@ impl App {
         if self.group_sel >= self.groups.len() {
             self.group_sel = self.groups.len().saturating_sub(1);
         }
+        self.group_scroll = clamp_list_scroll(
+            self.group_scroll,
+            self.group_sel,
+            self.groups.len(),
+            self.group_viewport,
+        );
         self.refilter();
     }
 
@@ -1216,6 +1306,12 @@ impl App {
         if self.session_sel >= self.visible.len() {
             self.session_sel = self.visible.len().saturating_sub(1);
         }
+        self.session_scroll = clamp_list_scroll(
+            self.session_scroll,
+            self.session_sel,
+            self.visible.len(),
+            self.session_viewport,
+        );
         self.load_transcript();
     }
 
@@ -1231,10 +1327,14 @@ impl App {
             self.cursor = 0;
             return;
         };
-        let key = owned_key(session);
-        if self.transcript_key.as_ref() == Some(&key) {
+        if self
+            .transcript_key
+            .as_ref()
+            .is_some_and(|key| session.key() == *key)
+        {
             return;
         }
+        let key = owned_key(session);
         self.scroll = 0;
         self.cursor = 0;
         self.open_selected(key);
@@ -1248,11 +1348,16 @@ impl App {
         let Some(session) = self.selected_session() else {
             return;
         };
-        let key = owned_key(session);
         let print = fingerprint(session);
-        if self.transcript_key.as_ref() == Some(&key) && self.transcript_print == print {
+        if self
+            .transcript_key
+            .as_ref()
+            .is_some_and(|key| session.key() == *key)
+            && self.transcript_print == print
+        {
             return;
         }
+        let key = owned_key(session);
         let at_end = self.scroll + self.viewport >= self.rendered.len();
         self.open_selected(key);
         if at_end || self.follow {
@@ -1352,7 +1457,7 @@ impl App {
         let Some(position) = self
             .visible
             .iter()
-            .position(|row| owned_key(&self.sessions[row.index]) == *target)
+            .position(|row| self.sessions[row.index].key() == *target)
         else {
             self.status = Some(format!(
                 "{} {} is not in this view",
@@ -1361,6 +1466,12 @@ impl App {
             return false;
         };
         self.session_sel = position;
+        self.session_scroll = clamp_list_scroll(
+            self.session_scroll,
+            self.session_sel,
+            self.visible.len(),
+            self.session_viewport,
+        );
         self.focus = Pane::Transcript;
         self.load_transcript();
         true
@@ -1421,7 +1532,7 @@ impl App {
         if let Some(position) = self
             .visible
             .iter()
-            .position(|row| owned_key(&self.sessions[row.index]) == *key)
+            .position(|row| self.sessions[row.index].key() == *key)
             && position != self.session_sel
         {
             self.session_sel = position;
@@ -1500,13 +1611,16 @@ impl App {
         if self.marked_groups.is_empty() {
             return Vec::new();
         }
+        let by_key =
+            (self.grouping == Grouping::Fleet).then(|| view::session_index(&self.sessions));
         self.sessions
             .iter()
             .filter(|session| {
-                self.marked_groups.contains(&view::group_key(
+                self.marked_groups.contains(&view::group_key_with_index(
                     session,
                     self.grouping,
                     &self.sessions,
+                    by_key.as_ref(),
                 ))
             })
             .map(owned_key)
@@ -1524,7 +1638,7 @@ impl App {
         keys.retain(|key| {
             self.sessions
                 .iter()
-                .any(|session| session.is_local() && session.identity() == *key)
+                .any(|session| session.is_local() && session.key() == *key)
         });
         let mut keys: Vec<_> = keys.into_iter().collect();
         keys.sort();
@@ -1544,7 +1658,7 @@ impl App {
             .filter(|key| {
                 self.sessions
                     .iter()
-                    .any(|s| s.is_local() && s.identity() == **key && s.archived != archive)
+                    .any(|s| s.is_local() && s.key() == **key && s.archived != archive)
             })
             .count();
         if count == 0 {
@@ -1614,6 +1728,22 @@ fn shift(current: usize, delta: isize, len: usize) -> usize {
         return 0;
     }
     current.saturating_add_signed(delta).min(len - 1)
+}
+
+/// Keep `selected` inside `[scroll, scroll + viewport)` with minimal movement.
+fn clamp_list_scroll(scroll: usize, selected: usize, total: usize, viewport: usize) -> usize {
+    if total == 0 || viewport == 0 {
+        return 0;
+    }
+    let selected = selected.min(total - 1);
+    let max_scroll = total.saturating_sub(viewport);
+    let mut scroll = scroll.min(max_scroll);
+    if selected < scroll {
+        scroll = selected;
+    } else if selected >= scroll + viewport {
+        scroll = selected + 1 - viewport;
+    }
+    scroll
 }
 
 /// Has the body changed? A `stat` for files; the scanned timestamp otherwise.

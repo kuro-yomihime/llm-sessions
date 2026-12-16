@@ -8,12 +8,14 @@
 //! fallback tagged [`crate::model::PathTrust::Decoded`].
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Caches repo-root lookups; one scan touches the same directories repeatedly.
 #[derive(Debug, Default)]
 pub struct Resolver {
+    recorded: HashMap<OsString, (PathBuf, PathBuf)>,
     roots: HashMap<PathBuf, Option<PathBuf>>,
 }
 
@@ -28,29 +30,48 @@ impl Resolver {
     /// enclosing repository, and maps a linked worktree onto its main
     /// worktree. Falls back to the literal path when the directory is gone.
     pub fn resolve(&mut self, recorded: &Path) -> PathBuf {
-        let canonical = fs::canonicalize(recorded).unwrap_or_else(|_| recorded.to_path_buf());
-        if let Some(cached) = self.roots.get(&canonical) {
-            return cached.clone().unwrap_or(canonical);
-        }
-        let root = repo_root(&canonical);
-        self.roots.insert(canonical.clone(), root.clone());
-        root.unwrap_or(canonical)
+        self.resolve_with_cwd(recorded).1.to_path_buf()
     }
-}
 
-/// Nearest ancestor holding `.git`, with linked worktrees mapped to their main
-/// worktree. `None` when the path is not inside a repository.
-fn repo_root(start: &Path) -> Option<PathBuf> {
-    for dir in start.ancestors() {
-        let dot_git = dir.join(".git");
-        match fs::metadata(&dot_git) {
-            Ok(meta) if meta.is_dir() => return Some(dir.to_path_buf()),
-            // A `.git` *file* means a linked worktree or submodule.
-            Ok(_) => return main_worktree(&dot_git).or_else(|| Some(dir.to_path_buf())),
-            Err(_) => {}
+    /// Keep the exact cwd for live attribution alongside the rolled-up workspace.
+    pub(crate) fn resolve_with_cwd(&mut self, recorded: &Path) -> (&Path, &Path) {
+        let key = recorded.as_os_str();
+        if !self.recorded.contains_key(key) {
+            let canonical = fs::canonicalize(recorded).unwrap_or_else(|_| recorded.to_path_buf());
+            let workspace = self
+                .repo_root(&canonical)
+                .unwrap_or_else(|| canonical.clone());
+            self.recorded.insert(key.to_owned(), (canonical, workspace));
         }
+        let (cwd, workspace) = &self.recorded[key];
+        (cwd, workspace)
     }
-    None
+
+    /// Cache misses too, but never use a non-repository ancestor as a workspace.
+    fn repo_root(&mut self, start: &Path) -> Option<PathBuf> {
+        let mut visited = 0;
+        let mut root = None;
+        for dir in start.ancestors() {
+            if let Some(cached) = self.roots.get(dir) {
+                root.clone_from(cached);
+                break;
+            }
+            visited += 1;
+            let dot_git = dir.join(".git");
+            if let Ok(meta) = fs::metadata(&dot_git) {
+                // A .git file means a linked worktree or submodule.
+                if !meta.is_dir() {
+                    root = main_worktree(&dot_git);
+                }
+                root.get_or_insert_with(|| dir.to_path_buf());
+                break;
+            }
+        }
+        for dir in start.ancestors().take(visited) {
+            self.roots.insert(dir.to_path_buf(), root.clone());
+        }
+        root
+    }
 }
 
 /// `.git` file -> `gitdir: <main>/.git/worktrees/<name>` -> `<main>`.
@@ -89,6 +110,40 @@ pub fn display(path: &Path, home: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn recorded_symlink_is_canonicalized_once_per_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let alias = tmp.path().join("alias");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        let mut resolver = Resolver::new();
+        let canonical = fs::canonicalize(&target).unwrap();
+        assert_eq!(resolver.resolve(&alias), canonical);
+        fs::remove_file(&alias).unwrap();
+        assert_eq!(resolver.resolve(&alias), canonical);
+        assert_eq!(Resolver::new().resolve(&alias), alias);
+    }
+
+    #[test]
+    fn repeated_cwds_and_siblings_reuse_the_scan_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let shared = root.join("src");
+        let first = shared.join("first");
+        let second = shared.join("second");
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let mut resolver = Resolver::new();
+        assert_eq!(resolver.resolve(&first), root);
+        fs::create_dir(shared.join(".git")).unwrap();
+        assert_eq!(resolver.resolve(&second), root);
+        assert_eq!(Resolver::new().resolve(&second), shared);
+        assert_eq!(resolver.resolve(&first), root);
+    }
 
     #[test]
     fn linked_worktree_rolls_up_to_main_worktree() {

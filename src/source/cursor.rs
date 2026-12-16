@@ -51,7 +51,11 @@ impl Source for Cursor {
             }
 
             let project_dir = project.path();
-            let workspace = project_workspace(&project_dir)?;
+            let (workspace, trust) = project_workspace(&project_dir)?;
+            let workspace = match trust {
+                PathTrust::Decoded => decode_project_dir(&project_dir),
+                PathTrust::Recorded => workspace,
+            };
             let mut transcripts = Vec::new();
             collect_transcripts(&project_dir.join("agent-transcripts"), &mut transcripts);
             for path in transcripts {
@@ -59,17 +63,8 @@ impl Source for Cursor {
                     continue;
                 };
                 let (updated, size) = mtime(&path)?;
-                let (recorded_cwd, trust) = match &workspace {
-                    Some(path) => (Some(path.clone()), PathTrust::Recorded),
-                    // A present `repo.json` without a usable `folder` is not
-                    // permission to guess. The flattened directory is only a
-                    // fallback when Cursor did not write repo metadata at all.
-                    None if project_dir.join("repo.json").exists() => (None, PathTrust::Recorded),
-                    None => (decode_project_dir(&project_dir), PathTrust::Decoded),
-                };
-
                 out.push(SessionSummary {
-                    recorded_cwd,
+                    recorded_cwd: workspace.clone(),
                     trust,
                     size_bytes: Some(size),
                     ..SessionSummary::new(id, SourceId::Cursor, updated, Locator::File { path })
@@ -82,8 +77,7 @@ impl Source for Cursor {
     fn open(&self, locator: &Locator) -> Result<Transcript> {
         let path = file_locator(self.id(), locator)?;
         let mut transcript = Transcript::new(transcript_id(path).unwrap_or_default(), self.id());
-        transcript.workspace =
-            project_dir(path).and_then(|dir| project_workspace(dir).ok().flatten());
+        transcript.workspace = project_dir(path).and_then(|dir| project_workspace(dir).ok()?.0);
 
         for record in read_records(path)? {
             let Some(role) = record
@@ -176,19 +170,20 @@ fn project_dir(transcript: &Path) -> Option<&Path> {
         .parent()
 }
 
-fn project_workspace(project_dir: &Path) -> Result<Option<PathBuf>> {
-    let repo = project_dir.join("repo.json");
-    if !repo.exists() {
-        return Ok(None);
-    }
-    let bytes = read_head(&repo, REPO_METADATA_BYTES)?;
-    let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return Ok(None);
+/// Only an absent repo.json permits a decoded fallback. Invalid metadata
+/// still counts as present, even when it supplies no usable folder.
+fn project_workspace(project_dir: &Path) -> Result<(Option<PathBuf>, PathTrust)> {
+    let bytes = match read_head(&project_dir.join("repo.json"), REPO_METADATA_BYTES) {
+        Ok(bytes) => bytes,
+        Err(crate::Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((None, PathTrust::Decoded));
+        }
+        Err(error) => return Err(error),
     };
-    Ok(metadata
-        .get("folder")
-        .and_then(serde_json::Value::as_str)
-        .and_then(file_uri_path))
+    let folder = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|metadata| metadata.get("folder")?.as_str().and_then(file_uri_path));
+    Ok((folder, PathTrust::Recorded))
 }
 
 /// Parse Cursor's `repo.json` URI without treating `+` as a space as form

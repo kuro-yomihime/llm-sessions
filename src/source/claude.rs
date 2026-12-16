@@ -13,14 +13,14 @@ use crate::model::{
     Block, Locator, PathTrust, Role, SessionSummary, SourceId, Transcript, Turn, Usage,
 };
 use crate::source::{
-    RemoteLayout, Source, clean_title, file_locator, flatten_text, head_records, mtime,
-    parse_rfc3339, push_unknown, read_head, read_records, read_tail, str_field,
+    RemoteLayout, Source, clean_title, file_locator, flatten_text, parse_rfc3339, push_unknown,
+    read_head_tail_with_meta, read_records, str_field,
 };
 
 const HEAD_BYTES: usize = 64 * 1024;
 /// `ai-title` is written after the first exchange, not at the end, but the
 /// tail is where a *renamed* session's latest title lands.
-const TAIL_BYTES: u64 = 128 * 1024;
+const TAIL_BYTES: usize = 128 * 1024;
 
 #[derive(Debug)]
 pub struct Claude {
@@ -87,15 +87,33 @@ impl Source for Claude {
     }
 }
 
+/// JSON can spell any character in the type tag with a Unicode escape.
+/// Let serde verify candidates, including escaped tags and arbitrary spacing.
+fn may_be_title(line: &[u8]) -> bool {
+    (line.contains(&b'-') && line.windows(8).any(|w| w == b"ai-title"))
+        || (line.contains(&b'\\') && line.windows(4).any(|w| w == br"\u00"))
+}
+
 fn read_summary(path: &Path, project_dir: &Path) -> Result<Option<SessionSummary>> {
-    let head = read_head(path, HEAD_BYTES)?;
+    let sample = read_head_tail_with_meta(path, HEAD_BYTES, TAIL_BYTES)?;
 
     let mut id = None;
     let mut cwd = None;
     let mut created = None;
     let mut title = None;
     let mut git_branch = None;
-    for record in head_records(&head) {
+    for line in sample.head.split(|&b| b == b'\n') {
+        if id.is_some()
+            && cwd.is_some()
+            && created.is_some()
+            && git_branch.is_some()
+            && !may_be_title(line)
+        {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
         id = id.or_else(|| str_field(&record, "sessionId"));
         cwd = cwd.or_else(|| str_field(&record, "cwd"));
         created = created.or_else(|| {
@@ -104,7 +122,12 @@ fn read_summary(path: &Path, project_dir: &Path) -> Result<Option<SessionSummary
                 .and_then(parse_rfc3339)
         });
         if record.get("type").and_then(serde_json::Value::as_str) == Some("ai-title") {
-            title = str_field(&record, "aiTitle");
+            // A complete head also serves as the tail, where only valid
+            // string titles supersede the previous one.
+            let next = str_field(&record, "aiTitle");
+            if sample.tail.is_some() || next.is_some() {
+                title = next;
+            }
         }
         if git_branch.is_none() {
             git_branch = str_field(&record, "gitBranch").filter(|branch| !branch.trim().is_empty());
@@ -114,16 +137,20 @@ fn read_summary(path: &Path, project_dir: &Path) -> Result<Option<SessionSummary
         return Ok(None);
     }
 
-    // A later rename supersedes the first title.
-    for record in head_records(&read_tail(path, TAIL_BYTES)?) {
-        if record.get("type").and_then(serde_json::Value::as_str) == Some("ai-title")
-            && let Some(t) = str_field(&record, "aiTitle")
-        {
-            title = Some(t);
+    // A later rename supersedes the first title. Stop at the last valid one.
+    if let Some(tail) = sample.tail {
+        for line in tail.rsplit(|&b| b == b'\n') {
+            if may_be_title(line)
+                && let Ok(record) = serde_json::from_slice::<serde_json::Value>(line)
+                && record.get("type").and_then(serde_json::Value::as_str) == Some("ai-title")
+                && let Some(t) = str_field(&record, "aiTitle")
+            {
+                title = Some(t);
+                break;
+            }
         }
     }
 
-    let (updated, size) = mtime(path)?;
     let (recorded_cwd, trust) = match cwd {
         Some(c) => (Some(PathBuf::from(c)), PathTrust::Recorded),
         None => (decode_project_dir(project_dir), PathTrust::Decoded),
@@ -134,7 +161,7 @@ fn read_summary(path: &Path, project_dir: &Path) -> Result<Option<SessionSummary
         trust,
         title: title.as_deref().and_then(clean_title),
         created,
-        size_bytes: Some(size),
+        size_bytes: Some(sample.size),
         // `gitBranch: "HEAD"` is Claude's detached-worktree marker, not a
         // usable branch name. A measured record also carries real names such
         // as `feat/EREP-357/product-naming-translations`.
@@ -142,7 +169,7 @@ fn read_summary(path: &Path, project_dir: &Path) -> Result<Option<SessionSummary
         ..SessionSummary::new(
             id.unwrap_or_default(),
             SourceId::Claude,
-            updated,
+            sample.updated,
             Locator::File {
                 path: path.to_path_buf(),
             },
@@ -345,6 +372,24 @@ mod tests {
         )
         .unwrap();
         read_summary(&path, &project).unwrap().unwrap()
+    }
+
+    #[test]
+    fn title_filter_preserves_escaped_head_and_tail_renames() {
+        assert!(!may_be_title(br#"{"type":"assistant","text":"hello"}"#));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let head = r#"{"sessionId":"s","cwd":"/work","timestamp":"2026-01-01T00:00:00Z","gitBranch":"main"}
+{"type":"ai-title","aiTitle":"original"}
+{"type" : "ai\u002dtitle", "aiTitle":"head"}
+{"type":"ai-title"}"#;
+        std::fs::write(&path, head).unwrap();
+        let title = || read_summary(&path, dir.path()).unwrap().unwrap().title;
+        assert_eq!(title().as_deref(), Some("head"));
+        let padding = "x".repeat(HEAD_BYTES + TAIL_BYTES);
+        let tail = r#"{"typ\u0065" : "\u0061i-title", "aiTitle":"tail\u0021"}"#;
+        std::fs::write(&path, format!("{head}\n{padding}\n{tail}")).unwrap();
+        assert_eq!(title().as_deref(), Some("tail!"));
     }
 
     #[test]
