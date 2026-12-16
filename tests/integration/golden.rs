@@ -58,6 +58,8 @@ fn materialise_sql(home: &Path) {
         fs::create_dir_all(path.parent().expect("parent")).expect("create");
         let sql = fs::read_to_string(golden().join(script)).expect("read sql");
         let conn = rusqlite::Connection::open(&path).expect("create fixture db");
+        conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA journal_mode = OFF;")
+            .expect("configure fixture db");
         conn.execute_batch(&sql).expect("apply fixture sql");
     }
 }
@@ -475,6 +477,8 @@ fn opencode_remote_sql_falls_back_for_single_generation_stores() {
         let (db_rel, queries) = source.remote_layout().sql.expect("OpenCode remote SQL");
         let db = home.path().join(db_rel);
         let conn = rusqlite::Connection::open(&db).expect("open fixture db");
+        conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA journal_mode = OFF;")
+            .expect("configure fixture db");
         conn.execute_batch(drop_tables).expect("restrict schema");
         let (chosen, mut statement) = queries
             .iter()

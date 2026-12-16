@@ -1,4 +1,3 @@
-#![cfg(all(feature = "serve", feature = "http"))]
 //! `serve --allow-insert` against a real server and a fake `omp` on PATH:
 //! a message goes through the agent's CLI, the agent writes the turn, and
 //! the transcript the client reads after `delivered` already has it.
@@ -6,6 +5,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -145,15 +145,18 @@ fn server(home: &Path, options: &[&str], delay: &str) -> Server {
             Instant::now() < deadline,
             "server readiness timeout: {text}"
         );
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-fn client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .unwrap()
+fn client() -> &'static reqwest::blocking::Client {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap()
+    })
 }
 
 fn get(server: &Server, path: &str) -> (u16, Value) {

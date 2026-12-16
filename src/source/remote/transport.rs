@@ -983,11 +983,23 @@ fi
         std::fs::create_dir(&tools).unwrap();
         let program = tools.join("omp");
         std::fs::copy("/bin/bash", &program).unwrap();
-        // `; :` keeps bash from exec'ing `sleep` in its place.
+        let hold = dir.path().join("hold");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&hold)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Block in bash's builtin `read` on an open read-write FIFO so no
+        // grandchild `sleep` survives `kill` or holds test stdio open.
+        let wait_cmd = format!("exec 3<>{hold:?}; read -r _ <&3");
         let spawn = |extra: &str| {
             Command::new(&program)
-                .args(["-c", "sleep 60; :", "omp", extra])
+                .args(["-c", &wait_cmd, "omp", extra])
                 .stdin(std::fs::File::open(&session).unwrap())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .spawn()
                 .unwrap()
         };
@@ -1301,7 +1313,7 @@ mv() {
         moved=yes
         ( sh -c "$B_SCRIPT" > "$OUT/b" 2>&1; echo $? > "$OUT/b.status" ) &
         i=0
-        while [ ! -e "$OUT/b.status" ] && [ $i -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+        while [ ! -e "$OUT/b.status" ] && [ $i -lt 6 ]; do sleep 0.05; i=$((i + 1)); done
     fi
     command mv "$@"
 }
@@ -1415,7 +1427,7 @@ ln() {
         let dir = peer.path().join(".local/state/llm-sessions");
         std::fs::create_dir_all(dir.join("origin-id.lock")).unwrap();
         std::fs::write(dir.join("origin-id"), "not a uuid\n").unwrap();
-        let output = init_output(&host, OriginInit::Repair, peer.path());
+        let output = shimmed_init(&host, OriginInit::Repair, peer.path(), "sleep() { :; }");
         assert!(!output.status.success(), "{output:?}");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("origin-id.lock"),
@@ -1496,7 +1508,10 @@ ln() {
             (OriginInit::Repair, None),
             (OriginInit::Repair, Some("not a uuid\n")),
         ] {
-            let script = host.init_script(init);
+            let script = format!(
+                "sleep() {{ command sleep 0.02; }}\n{}",
+                host.init_script(init)
+            );
             for _ in 0..5 {
                 let peer = tempfile::tempdir().unwrap();
                 let dir = peer.path().join(".local/state/llm-sessions");

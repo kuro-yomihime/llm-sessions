@@ -1989,8 +1989,11 @@ mod tests {
                 .arg0("omp")
                 .arg("-c")
                 .arg(format!(
-                    "cd {recorded:?} && printf ok > {ready:?} && while :; do sleep 1; done"
+                    "cd {recorded:?} && printf ok > {ready:?} && read -r _"
                 ))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .spawn()
                 .unwrap(),
         );
@@ -2092,8 +2095,11 @@ mod tests {
                 .arg0("hermes")
                 .arg("-c")
                 .arg(format!(
-                    "cd {physical:?} && printf ok > {ready:?} && while :; do sleep 1; done"
+                    "cd {physical:?} && printf ok > {ready:?} && read -r _"
                 ))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .spawn()
                 .unwrap(),
         );
