@@ -229,7 +229,7 @@ struct StatsQuery {
 struct Bucket {
     sessions: usize,
     live: usize,
-    priced: usize,
+    with_usage: usize,
     usage: Usage,
 }
 
@@ -240,7 +240,7 @@ impl Bucket {
             self.live += 1;
         }
         if let Some(usage) = usage {
-            self.priced += 1;
+            self.with_usage += 1;
             self.usage.input = self.usage.input.saturating_add(usage.input);
             self.usage.output = self.usage.output.saturating_add(usage.output);
             self.usage.cost += usage.cost;
@@ -248,7 +248,8 @@ impl Bucket {
     }
 }
 
-/// Aggregate activity and spend over the published snapshot (`stats:read`).
+/// Filter and group by last update, assigning whole-session usage to that
+/// day rather than estimating daily spend (`stats:read`).
 ///
 /// `byWorkspace` exposes filesystem paths, so it is included only when the
 /// caller also holds `sessions:metadata`; stats-only keys still receive
@@ -283,7 +284,9 @@ async fn stats(
     let mut archived = 0usize;
     let mut subagents = 0usize;
     let mut by_agent: HashMap<&'static str, Bucket> = HashMap::new();
-    let mut by_workspace: HashMap<String, Bucket> = HashMap::new();
+    let include_paths = principal.has_scope(Scope::SESSIONS_METADATA);
+    let mut by_workspace = HashMap::new();
+    let mut distinct_workspaces = std::collections::HashSet::new();
     let mut by_day: BTreeMap<String, Bucket> = BTreeMap::new();
 
     for session in snapshot
@@ -305,11 +308,18 @@ async fn stats(
             .entry(session.source.name())
             .or_default()
             .add(live, session.usage);
-        let ws = session.workspace.as_ref().map_or_else(
-            || "—".to_owned(),
-            |path| path.to_string_lossy().into_owned(),
-        );
-        by_workspace.entry(ws).or_default().add(live, session.usage);
+        let ws = session
+            .workspace
+            .as_deref()
+            .map_or_else(|| "—".into(), std::path::Path::to_string_lossy);
+        if include_paths {
+            by_workspace
+                .entry(ws)
+                .or_insert_with(Bucket::default)
+                .add(live, session.usage);
+        } else {
+            distinct_workspaces.insert(ws);
+        }
         let day = session.updated.to_offset(offset).date().to_string();
         by_day.entry(day).or_default().add(live, session.usage);
     }
@@ -317,9 +327,11 @@ async fn stats(
     let mut agents: Vec<_> = by_agent.into_iter().collect();
     agents.sort_by(|a, b| b.1.sessions.cmp(&a.1.sessions).then_with(|| a.0.cmp(b.0)));
 
-    let workspace_count = by_workspace.len();
-    let mut workspaces: Vec<_> = by_workspace.into_iter().collect();
-    workspaces.sort_by(|a, b| b.1.sessions.cmp(&a.1.sessions).then_with(|| a.0.cmp(&b.0)));
+    let workspace_count = if include_paths {
+        by_workspace.len()
+    } else {
+        distinct_workspaces.len()
+    };
 
     let days: Vec<_> = by_day
         .into_iter()
@@ -328,7 +340,8 @@ async fn stats(
             json!({
                 "day": day,
                 "sessions": bucket.sessions,
-                "priced": bucket.priced,
+                "priced": bucket.with_usage,
+                "usageUnavailable": bucket.sessions - bucket.with_usage,
                 "usage": bucket.usage,
             })
         })
@@ -337,6 +350,14 @@ async fn stats(
     let mut body = serde_json::Map::from_iter([
         ("serverTime".into(), json!(now())),
         ("tz".into(), json!(format_offset(offset))),
+        (
+            "attribution".into(),
+            json!({
+                "since": "sessionUpdated",
+                "byDay": "sessionUpdated",
+                "usage": "wholeSession",
+            }),
+        ),
         (
             "since".into(),
             json!(since.and_then(|at| at.format(&Rfc3339).ok())),
@@ -349,7 +370,8 @@ async fn stats(
                 "archived": archived,
                 "subagents": subagents,
                 "workspaces": workspace_count,
-                "priced": totals.priced,
+                "priced": totals.with_usage,
+                "usageUnavailable": totals.sessions - totals.with_usage,
                 "usage": totals.usage,
             }),
         ),
@@ -362,7 +384,8 @@ async fn stats(
                         "agent": agent,
                         "sessions": bucket.sessions,
                         "live": bucket.live,
-                        "priced": bucket.priced,
+                        "priced": bucket.with_usage,
+                        "usageUnavailable": bucket.sessions - bucket.with_usage,
                         "usage": bucket.usage,
                     }))
                     .collect::<Vec<_>>()
@@ -370,7 +393,9 @@ async fn stats(
         ),
         ("byDay".into(), json!(days)),
     ]);
-    if principal.has_scope(Scope::SESSIONS_METADATA) {
+    if include_paths {
+        let mut workspaces: Vec<_> = by_workspace.into_iter().collect();
+        workspaces.sort_by(|a, b| b.1.sessions.cmp(&a.1.sessions).then_with(|| a.0.cmp(&b.0)));
         body.insert(
             "byWorkspace".into(),
             json!(
@@ -380,7 +405,8 @@ async fn stats(
                         "workspace": workspace,
                         "sessions": bucket.sessions,
                         "live": bucket.live,
-                        "priced": bucket.priced,
+                        "priced": bucket.with_usage,
+                        "usageUnavailable": bucket.sessions - bucket.with_usage,
                         "usage": bucket.usage,
                     }))
                     .collect::<Vec<_>>()
@@ -1774,6 +1800,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stats_assign_whole_sessions_to_the_local_update_day() {
+        let Harness {
+            app, tx, opened, ..
+        } = harness();
+        let cutoff = OffsetDateTime::parse("2025-01-03T22:00:00Z", &Rfc3339).unwrap();
+        let mut multi = row("multi");
+        multi.created = Some(cutoff - time::Duration::days(2));
+        multi.updated = cutoff;
+        multi.workspace = Some("/project".into());
+        multi.usage = Some(Usage {
+            input: 20,
+            output: 5,
+            cost: 0.25,
+        });
+        let mut old = multi.clone();
+        old.id = "excluded".into();
+        old.updated -= time::Duration::SECOND;
+        let mut zero = row("zero");
+        zero.updated = cutoff + time::Duration::DAY;
+        zero.usage = Some(Usage::default());
+        let mut missing = row("missing");
+        missing.updated = zero.updated + time::Duration::DAY;
+        let mut snap = snapshot("[]");
+        snap.sessions = vec![old, multi, zero, missing];
+        publish(&tx, snap);
+
+        let uri = "/v1/stats?since=2025-01-03T22:00:00Z&tz=%2B02:00";
+        let (status, body) = get(&app, uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["attribution"]["since"], "sessionUpdated");
+        assert_eq!(body["attribution"]["byDay"], "sessionUpdated");
+        assert_eq!(body["attribution"]["usage"], "wholeSession");
+        let totals = &body["totals"];
+        assert_eq!(totals["sessions"], 3);
+        assert_eq!(totals["workspaces"], 2);
+        assert_eq!(totals["priced"], 2);
+        assert_eq!(totals["usageUnavailable"], 1);
+        assert_eq!(body["byAgent"][0]["usageUnavailable"], 1);
+        assert_eq!(body["byWorkspace"][0]["usageUnavailable"], 1);
+        let days = &body["byDay"];
+        assert_eq!(days[2]["day"], "2025-01-04");
+        assert_eq!(days[2]["usage"], json!({"input":20,"output":5,"cost":0.25}));
+        assert_eq!(totals["usage"], days[2]["usage"]);
+        assert_eq!(days[1]["usage"], json!(Usage::default()));
+        assert_eq!(days[1]["usageUnavailable"], 0);
+        assert_eq!(days[0]["usage"], days[1]["usage"]);
+        assert_eq!(days[0]["usageUnavailable"], 1);
+        assert!(opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn scoped_keys_gate_body_queries_workspace_paths_federation_and_bounded_audit() {
         use crate::storage::keys::{KeyStore, Scope};
 
@@ -1992,6 +2069,12 @@ mod tests {
             StatusCode::NOT_FOUND
         );
 
+        assert_eq!(
+            get_with("/v1/stats".into(), Some(meta.plaintext.clone()))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
         // `stats:read` alone omits `byWorkspace` paths; combined with
         // `sessions:metadata` includes `byWorkspace`.
         let (status, stats_only_body) =
@@ -2005,7 +2088,8 @@ mod tests {
         );
         let (status, full_stats) = get_with("/v1/stats".into(), Some(full.plaintext.clone())).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(full_stats.get("byWorkspace").is_some());
+        assert_eq!(full_stats["totals"], stats_only_body["totals"]);
+        assert_eq!(full_stats["byWorkspace"][0]["sessions"], 2);
 
         // Unauthenticated fallback 404s and `/v1/healthz` do not write to the audit log.
         assert_eq!(
