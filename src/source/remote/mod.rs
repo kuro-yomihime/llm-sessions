@@ -1653,6 +1653,17 @@ fn refresh(hosts: &[HostConfig], home: &Path) -> (Vec<SessionSummary>, Vec<Strin
 }
 
 #[cfg(test)]
+struct Kill(std::process::Child);
+
+#[cfg(test)]
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1964,14 +1975,6 @@ mod tests {
     fn idle_guard_checks_the_recorded_directory_and_fails_closed() {
         use std::os::unix::process::CommandExt;
 
-        struct Kill(std::process::Child);
-        impl Drop for Kill {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         std::fs::create_dir_all(state.join("llm-sessions")).unwrap();
@@ -2070,14 +2073,6 @@ mod tests {
     #[test]
     fn idle_guard_resolves_symlinked_directories_before_comparing() {
         use std::os::unix::process::CommandExt;
-
-        struct Kill(std::process::Child);
-        impl Drop for Kill {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
