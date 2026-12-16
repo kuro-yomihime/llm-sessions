@@ -124,7 +124,7 @@ impl Proc {
         let fd_dir = self.dir(pid).join("fd");
         let mut out = Vec::new();
         for entry in fs::read_dir(&fd_dir)? {
-            if let Some(descriptor) = read_descriptor(entry?) {
+            if let Some(descriptor) = read_descriptor(&entry?) {
                 out.push(descriptor);
             }
         }
@@ -166,7 +166,7 @@ impl Proc {
     }
 }
 
-fn read_descriptor(entry: fs::DirEntry) -> Option<(OsString, Option<PathBuf>)> {
+fn read_descriptor(entry: &fs::DirEntry) -> Option<(OsString, Option<PathBuf>)> {
     let target = match fs::read_link(entry.path()) {
         Ok(target) => Some(target),
         // The fd closed between readdir and readlink.
@@ -242,7 +242,7 @@ mod tests {
         std::os::unix::fs::symlink("socket:[12]", &fd).unwrap();
         let entry = fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap();
         fs::remove_file(fd).unwrap();
-        assert_eq!(read_descriptor(entry), None);
+        assert_eq!(read_descriptor(&entry), None);
     }
 
     #[test]
